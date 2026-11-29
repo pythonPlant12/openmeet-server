@@ -435,6 +435,8 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         get("/social/link-previews"),
         get("/social/link-previews/image"),
         post("/social/notifications/not-a-uuid/read", "{}"),
+        get("/social/gifs"),
+        get("/social/gifs?q=cat&limit=not-a-number"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -627,6 +629,27 @@ async fn link_previews_refuse_non_public_links() {
         let what = describe(&route);
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
         assert_eq!(body_text(response).await, "Unsupported link", "{what}");
+    }
+}
+
+/// The test process sets no Giphy env, so both GIF routes fail closed before they contact anything.
+#[tokio::test]
+async fn gif_routes_without_giphy_env_are_not_configured() {
+    let router = test_router();
+    let token = access_token();
+    for route in [
+        get("/social/gifs?q=cat"),
+        get("/social/gifs/abc123/image"),
+        get("/social/gifs/abc123/image?size=preview"),
+    ] {
+        let response = send(&router, request(&route, Some(&token))).await;
+        let what = describe(&route);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+        assert_eq!(
+            body_text(response).await,
+            "GIF search is not configured",
+            "{what}"
+        );
     }
 }
 

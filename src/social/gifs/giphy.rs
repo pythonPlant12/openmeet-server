@@ -1,85 +1,77 @@
-//! GIF search for the chat `/giphy` command. The server calls Giphy, so the API key stays private, and it
-//! serves the GIF images itself, so, as with link previews, users never contact a third party from the chat.
-//!
-//! Only Giphy's own hosts are contacted: search goes to the fixed API URL, and images are built from a GIF ID
-//! that must be alphanumeric, so neither endpoint can be pointed at another address.
+//! The Giphy client: configuration from env, one shared HTTP client, a global request limit, and
+//! size-limited reads of Giphy's responses.
 
 use std::{sync::OnceLock, time::Duration};
 
-use axum::{
-    Json, Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::get,
-};
+use axum::http::StatusCode;
 use reqwest::redirect;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::{AppState, auth::extractors::extract_user_id};
+use super::serializers::Gif;
+use crate::common::{ApiError, ApiResult};
 
-const SEARCH_URL: &str = "https://api.giphy.com/v1/gifs/search";
-const MEDIA_URL: &str = "https://media.giphy.com/media";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(6);
-const MAX_QUERY_CHARACTERS: usize = 100;
-const MAX_RESULTS: u8 = 24;
 const MAX_ID_LENGTH: usize = 64;
 const MAX_SEARCH_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const MAX_CONCURRENT_GIPHY_REQUESTS: usize = 8;
 
-pub fn gif_routes() -> Router<AppState> {
-    Router::new()
-        .route("/", get(search_gifs))
-        .route("/{id}/image", get(get_gif_image))
+/// The operator's Giphy settings. Every value is required and has no default in code.
+#[derive(Debug, PartialEq)]
+pub(super) struct GiphyConfig {
+    search_url: String,
+    media_url: String,
+    api_key: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct SearchQuery {
-    q: String,
-    limit: Option<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct Gif {
-    id: String,
-    title: String,
-    width: u32,
-    height: u32,
-}
-
-async fn search_gifs(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<SearchQuery>,
-) -> Result<Json<Vec<Gif>>, (StatusCode, String)> {
-    extract_user_id(&state.jwt, &headers)?;
-    let api_key = std::env::var("GIPHY_API_KEY")
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "GIF search is not configured".to_string(),
-        ))?;
-    let search: String = query.q.trim().chars().take(MAX_QUERY_CHARACTERS).collect();
-    if search.is_empty() {
-        return Ok(Json(Vec::new()));
+impl GiphyConfig {
+    /// Reads `GIPHY_SEARCH_URL`, `GIPHY_MEDIA_URL`, and `GIPHY_API_KEY` on every request, so `None`
+    /// means GIF search is off.
+    pub(super) fn from_env() -> Option<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
     }
-    let limit = query
-        .limit
-        .unwrap_or(MAX_RESULTS)
-        .clamp(1, MAX_RESULTS)
-        .to_string();
 
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let value = |name: &str| {
+            lookup(name)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        Some(Self {
+            search_url: value("GIPHY_SEARCH_URL")?,
+            media_url: value("GIPHY_MEDIA_URL")?,
+            api_key: value("GIPHY_API_KEY")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ImageSize {
+    /// The picker's small rendition.
+    Preview,
+    Full,
+}
+
+impl ImageSize {
+    fn file(self) -> &'static str {
+        match self {
+            Self::Preview => "200w.webp",
+            Self::Full => "giphy.webp",
+        }
+    }
+}
+
+/// Searches Giphy for `search`, which the caller has trimmed and checked to be non-empty.
+pub(super) async fn search(config: &GiphyConfig, search: &str, limit: u8) -> ApiResult<Vec<Gif>> {
+    let limit = limit.to_string();
     let _permit = acquire_giphy_permit()?;
     let response = http_client()
-        .get(SEARCH_URL)
+        .get(&config.search_url)
         .query(&[
-            ("api_key", api_key.trim()),
-            ("q", search.as_str()),
+            ("api_key", config.api_key.as_str()),
+            ("q", search),
             ("limit", limit.as_str()),
             ("rating", "g"),
         ])
@@ -99,33 +91,18 @@ async fn search_gifs(
     let body = read_limited(response, MAX_SEARCH_BYTES)
         .await
         .ok_or_else(bad_gateway)?;
-    Ok(Json(parse_search(&body).ok_or_else(bad_gateway)?))
+    parse_search(&body).ok_or_else(bad_gateway)
 }
 
-#[derive(Debug, Deserialize)]
-struct ImageQuery {
-    /// `preview` for the picker's small rendition; anything else serves the full GIF.
-    size: Option<String>,
-}
-
-async fn get_gif_image(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<ImageQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    extract_user_id(&state.jwt, &headers)?;
-    if !is_gif_id(&id) {
-        return Err((StatusCode::BAD_REQUEST, "Unsupported GIF".to_string()));
-    }
-    let file = if query.size.as_deref() == Some("preview") {
-        "200w.webp"
-    } else {
-        "giphy.webp"
-    };
+/// Fetches one GIF image. The caller has checked `id` with [`is_gif_id`].
+pub(super) async fn fetch_image(
+    config: &GiphyConfig,
+    id: &str,
+    size: ImageSize,
+) -> ApiResult<Vec<u8>> {
     let _permit = acquire_giphy_permit()?;
     let response = http_client()
-        .get(format!("{MEDIA_URL}/{id}/{file}"))
+        .get(image_url(config, id, size))
         .send()
         .await
         .map_err(|error| {
@@ -136,43 +113,35 @@ async fn get_gif_image(
         tracing::warn!("[gifs] image returned {}", response.status());
         return Err(upstream_status_error(response.status(), "GIF not found"));
     }
-    let bytes = read_limited(response, MAX_IMAGE_BYTES)
+    read_limited(response, MAX_IMAGE_BYTES)
         .await
-        .ok_or_else(bad_gateway)?;
-
-    Ok((
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/webp")),
-            // Giphy media never changes for an ID.
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=86400, immutable"),
-            ),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+        .ok_or_else(bad_gateway)
 }
 
-fn bad_gateway() -> (StatusCode, String) {
-    (
-        StatusCode::BAD_GATEWAY,
-        "GIF search is unavailable".to_string(),
+fn image_url(config: &GiphyConfig, id: &str, size: ImageSize) -> String {
+    format!(
+        "{}/{id}/{}",
+        config.media_url.trim_end_matches('/'),
+        size.file()
     )
 }
 
-fn service_unavailable() -> (StatusCode, String) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "GIF search is unavailable".to_string(),
-    )
+/// Giphy IDs are short alphanumeric strings. Anything else is rejected before a URL is built from it.
+pub(super) fn is_gif_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ID_LENGTH
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-fn upstream_status_error(status: StatusCode, message: &str) -> (StatusCode, String) {
+fn bad_gateway() -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, "GIF search is unavailable")
+}
+
+fn service_unavailable() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "GIF search is unavailable")
+}
+
+fn upstream_status_error(status: StatusCode, message: &str) -> ApiError {
     let status = match status {
         StatusCode::NOT_FOUND => StatusCode::NOT_FOUND,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
@@ -180,10 +149,10 @@ fn upstream_status_error(status: StatusCode, message: &str) -> (StatusCode, Stri
         }
         _ => StatusCode::BAD_GATEWAY,
     };
-    (status, message.to_string())
+    ApiError::new(status, message)
 }
 
-fn acquire_giphy_permit() -> Result<SemaphorePermit<'static>, (StatusCode, String)> {
+fn acquire_giphy_permit() -> ApiResult<SemaphorePermit<'static>> {
     giphy_semaphore()
         .try_acquire()
         .map_err(|_| service_unavailable())
@@ -201,13 +170,6 @@ fn log_request_failure(operation: &str, error: &reqwest::Error) {
         error.is_timeout(),
         error.is_connect(),
     );
-}
-
-/// Giphy IDs are short alphanumeric strings. Anything else is rejected before a URL is built from it.
-fn is_gif_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ID_LENGTH
-        && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 #[derive(Debug, Deserialize)]
@@ -294,7 +256,74 @@ fn http_client() -> &'static reqwest::Client {
 
 #[cfg(test)]
 mod tests {
+    use axum::response::IntoResponse;
+
     use super::*;
+
+    fn lookup<'a>(values: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    const FULL_ENV: [(&str, &str); 3] = [
+        ("GIPHY_SEARCH_URL", "https://api.giphy.com/v1/gifs/search"),
+        ("GIPHY_MEDIA_URL", "https://media.giphy.com/media/"),
+        ("GIPHY_API_KEY", " secret "),
+    ];
+
+    #[test]
+    fn reads_both_urls_and_the_key_from_env() {
+        assert_eq!(
+            GiphyConfig::from_lookup(lookup(&FULL_ENV)),
+            Some(GiphyConfig {
+                search_url: "https://api.giphy.com/v1/gifs/search".to_string(),
+                media_url: "https://media.giphy.com/media/".to_string(),
+                api_key: "secret".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_missing_or_blank_url_or_key_turns_gif_search_off() {
+        for name in ["GIPHY_SEARCH_URL", "GIPHY_MEDIA_URL", "GIPHY_API_KEY"] {
+            let missing: Vec<_> = FULL_ENV
+                .into_iter()
+                .filter(|(key, _)| *key != name)
+                .collect();
+            assert_eq!(
+                GiphyConfig::from_lookup(lookup(&missing)),
+                None,
+                "{name} missing"
+            );
+
+            let blank: Vec<_> = FULL_ENV
+                .into_iter()
+                .map(|(key, value)| (key, if key == name { "  " } else { value }))
+                .collect();
+            assert_eq!(
+                GiphyConfig::from_lookup(lookup(&blank)),
+                None,
+                "{name} blank"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_image_urls_from_the_configured_media_url() {
+        let config = GiphyConfig::from_lookup(lookup(&FULL_ENV)).unwrap();
+        assert_eq!(
+            image_url(&config, "abc123", ImageSize::Preview),
+            "https://media.giphy.com/media/abc123/200w.webp"
+        );
+        assert_eq!(
+            image_url(&config, "abc123", ImageSize::Full),
+            "https://media.giphy.com/media/abc123/giphy.webp"
+        );
+    }
 
     #[test]
     fn accepts_only_alphanumeric_gif_ids() {
@@ -335,20 +364,22 @@ mod tests {
 
     #[test]
     fn maps_upstream_statuses_without_hiding_not_found_or_rate_limits() {
+        let status = |upstream| {
+            upstream_status_error(upstream, "test")
+                .into_response()
+                .status()
+        };
+        assert_eq!(status(StatusCode::NOT_FOUND), StatusCode::NOT_FOUND);
         assert_eq!(
-            upstream_status_error(StatusCode::NOT_FOUND, "test").0,
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            upstream_status_error(StatusCode::TOO_MANY_REQUESTS, "test").0,
+            status(StatusCode::TOO_MANY_REQUESTS),
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            upstream_status_error(StatusCode::SERVICE_UNAVAILABLE, "test").0,
+            status(StatusCode::SERVICE_UNAVAILABLE),
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            upstream_status_error(StatusCode::INTERNAL_SERVER_ERROR, "test").0,
+            status(StatusCode::INTERNAL_SERVER_ERROR),
             StatusCode::BAD_GATEWAY
         );
     }

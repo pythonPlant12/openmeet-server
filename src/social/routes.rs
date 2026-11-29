@@ -5,8 +5,7 @@ use axum::{
 };
 
 use super::{
-    badges, call_session_routes, conversation_routes, events, friends,
-    gifs::gif_routes,
+    badges, call_session_routes, conversation_routes, events, friends, gifs,
     handlers::{
         MAX_AVATAR_UPLOAD_BYTES, get_self_profile, get_user_avatar, get_user_profile,
         remove_avatar, search_users, update_self_profile, upload_avatar,
@@ -46,6 +45,6 @@ pub(crate) fn routes() -> Router<AppState> {
         .nest("/meeting-sessions", meeting_session_routes())
         .nest("/meeting-rooms", meeting_room_routes())
         .nest("/link-previews", link_previews::routes())
-        .nest("/gifs", gif_routes())
+        .nest("/gifs", gifs::routes())
         .nest("/conversations", conversation_routes())
 }

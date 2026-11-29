@@ -5,7 +5,7 @@ mod call_sessions;
 mod conversations;
 pub(crate) mod events;
 pub(crate) mod friends;
-mod gifs;
+pub(crate) mod gifs;
 mod group_invitations;
 mod handlers;
 pub(crate) mod link_previews;
