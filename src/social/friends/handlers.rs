@@ -30,7 +30,7 @@ use crate::{
         avatars::user_avatar_url,
         events::services::SocialResource,
         models::UserStatus,
-        notifications::{create_notification, delete_unread_notifications},
+        notifications::services::{create_notification, delete_unread_notifications},
         presence::{
             models::UserPresence,
             services::{Relationship, visible_presence},

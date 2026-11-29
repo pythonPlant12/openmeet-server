@@ -22,13 +22,13 @@ use crate::{
             ensure_user_exists, group_avatar_url, group_member_role, group_policy, internal_error,
             load_group_for_update, publish_group_update, require_group_admin_for_update,
         },
-        create_notification,
         events::services::SocialResource,
         models::{
             AcceptGroupInvitationRequest, Conversation, ConversationResponse,
             CreateGroupInvitationRequest, GroupAccessPolicy, GroupInvitation,
             GroupInvitationResponse, NewGroupInvitation,
         },
+        notifications::services::create_notification,
     },
 };
 

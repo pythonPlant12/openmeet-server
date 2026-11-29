@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::schema::{
     call_session_members, call_sessions, conversation_members, conversation_message_attachments,
     conversation_messages, conversations, direct_message_requests, group_invitations,
-    notifications, revoked_sfu_rooms, users,
+    revoked_sfu_rooms, users,
 };
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -226,28 +226,6 @@ pub struct NewDirectMessageRequest {
     pub recipient_id: Uuid,
 }
 
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = notifications)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct Notification {
-    pub id: Uuid,
-    pub recipient_id: Uuid,
-    pub actor_id: Uuid,
-    pub kind: String,
-    pub data: serde_json::Value,
-    pub created_at: DateTime<Utc>,
-    pub read_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = notifications)]
-pub struct NewNotification<'a> {
-    pub recipient_id: Uuid,
-    pub actor_id: Uuid,
-    pub kind: &'a str,
-    pub data: serde_json::Value,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct SearchUsersQuery {
     pub query: String,
@@ -442,17 +420,6 @@ pub struct UpdateSelfProfileRequest {
     pub nickname: Option<String>,
     pub status: Option<UserStatus>,
     pub status_message: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NotificationResponse {
-    pub id: Uuid,
-    pub kind: String,
-    pub actor_id: Uuid,
-    pub actor_name: String,
-    pub data: serde_json::Value,
-    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize)]

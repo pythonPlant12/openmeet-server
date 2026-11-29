@@ -14,7 +14,7 @@ use super::{
     link_previews,
     meeting_rooms::meeting_room_routes,
     meetings::meeting_session_routes,
-    notification_routes, presence, start_call_session,
+    notifications, presence, start_call_session,
 };
 use crate::AppState;
 
@@ -36,7 +36,7 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .nest("/presence", presence::routes())
         .nest("/events", events::routes())
-        .nest("/notifications", notification_routes())
+        .nest("/notifications", notifications::routes())
         .nest("/badges", badges::routes())
         .route(
             "/conversations/{id}/call-sessions",

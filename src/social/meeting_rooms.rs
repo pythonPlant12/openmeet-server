@@ -40,10 +40,10 @@ use crate::{
     social::{
         avatars::user_avatar_url,
         conversations::{hash_group_password, verify_group_password},
-        create_notification,
         events::services::SocialResource,
         handlers::{is_valid_room_id, user_search_pattern, validated_user_search_query},
         models::GroupAccessPolicy,
+        notifications::services::create_notification,
     },
 };
 

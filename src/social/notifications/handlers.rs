@@ -1,77 +1,30 @@
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    routing::{get, post},
+    http::StatusCode,
 };
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use serde_json::Value;
+use diesel_async::RunQueryDsl;
 use uuid::Uuid;
 
+use super::{models::Notification, serializers::NotificationResponse};
 use crate::{
     AppState,
-    auth::extractors::extract_user_id,
+    auth::CurrentUser,
     common::ApiResult,
     schema::{notifications, users},
-    social::models::{NewNotification, Notification, NotificationResponse},
 };
 
-pub(crate) fn notification_routes() -> Router<AppState> {
-    Router::new()
-        .route("/", get(list_notifications))
-        .route("/{id}/read", post(mark_notification_read))
-}
-
-pub(crate) async fn create_notification(
-    conn: &mut AsyncPgConnection,
-    recipient_id: Uuid,
-    actor_id: Uuid,
-    kind: &str,
-    data: Value,
-) -> Result<(), diesel::result::Error> {
-    diesel::insert_into(notifications::table)
-        .values(NewNotification {
-            recipient_id,
-            actor_id,
-            kind,
-            data,
-        })
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
-/// Deletes the unread notifications of `kind` that `actor_id` caused for `recipient_id`, such as the
-/// notification of a friend request that was withdrawn before it was read. The caller has authorized.
-pub(crate) async fn delete_unread_notifications(
-    conn: &mut AsyncPgConnection,
-    recipient_id: Uuid,
-    actor_id: Uuid,
-    kind: &str,
-) -> Result<(), diesel::result::Error> {
-    diesel::delete(
-        notifications::table
-            .filter(notifications::recipient_id.eq(recipient_id))
-            .filter(notifications::actor_id.eq(actor_id))
-            .filter(notifications::kind.eq(kind))
-            .filter(notifications::read_at.is_null()),
-    )
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
-async fn list_notifications(
+// GET /social/notifications
+pub(super) async fn list_notifications(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: CurrentUser,
 ) -> ApiResult<Json<Vec<NotificationResponse>>> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await?;
     let notifications_with_actors: Vec<(Notification, String)> = notifications::table
         .inner_join(users::table.on(users::id.eq(notifications::actor_id)))
-        .filter(notifications::recipient_id.eq(user_id))
+        .filter(notifications::recipient_id.eq(user.id()))
         .filter(notifications::read_at.is_null())
         .order(notifications::created_at.desc())
         .limit(100)
@@ -87,18 +40,18 @@ async fn list_notifications(
     ))
 }
 
-async fn mark_notification_read(
+// POST /social/notifications/{id}/read: 204 also when no unread notification of the user matches.
+pub(super) async fn mark_notification_read(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: CurrentUser,
     Path(notification_id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await?;
 
     diesel::update(
         notifications::table
             .filter(notifications::id.eq(notification_id))
-            .filter(notifications::recipient_id.eq(user_id))
+            .filter(notifications::recipient_id.eq(user.id()))
             .filter(notifications::read_at.is_null()),
     )
     .set(notifications::read_at.eq(Utc::now()))

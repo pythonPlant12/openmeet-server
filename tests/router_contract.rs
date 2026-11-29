@@ -434,6 +434,7 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         post("/social/friends/not-a-uuid/accept", "{}"),
         get("/social/link-previews"),
         get("/social/link-previews/image"),
+        post("/social/notifications/not-a-uuid/read", "{}"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
