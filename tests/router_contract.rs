@@ -429,6 +429,9 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         post("/admin/roles", "{"),
         post("/admin/roles", "{}"),
         patch("/admin/roles/contract", "not json"),
+        post("/social/friends", "{"),
+        delete("/social/friends/not-a-uuid"),
+        post("/social/friends/not-a-uuid/accept", "{}"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -574,6 +577,10 @@ async fn database_failures_return_the_shared_500_body() {
         get("/admin/overview"),
         get("/admin/roles"),
         delete("/admin/roles/contract"),
+        get("/social/friends"),
+        post("/social/friends", r#"{"email":"ada@example.com"}"#),
+        delete(format!("/social/friends/{id}")),
+        post(format!("/social/friends/{id}/accept"), "{}"),
         get("/social/badges"),
         get("/social/notifications"),
         post(format!("/social/notifications/{id}/read"), "{}"),
@@ -590,6 +597,17 @@ async fn database_failures_return_the_shared_500_body() {
         assert_request_id(&response, &what);
         assert_eq!(body_text(response).await, INTERNAL_SERVER_ERROR, "{what}");
     }
+}
+
+#[tokio::test]
+async fn friend_requests_need_an_email_or_a_user_id() {
+    let router = test_router();
+    let route = post("/social/friends", r#"{"email":"  "}"#);
+
+    let response = send(&router, request(&route, Some(&access_token()))).await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_text(response).await, "Email or user ID is required");
 }
 
 #[tokio::test]

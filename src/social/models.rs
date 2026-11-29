@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::schema::{
     call_session_members, call_sessions, conversation_members, conversation_message_attachments,
-    conversation_messages, conversations, direct_message_requests, friendships, group_invitations,
+    conversation_messages, conversations, direct_message_requests, group_invitations,
     notifications, revoked_sfu_rooms, user_presence, users,
 };
 
@@ -227,25 +227,6 @@ pub struct NewDirectMessageRequest {
 }
 
 #[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = friendships)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct Friendship {
-    pub id: Uuid,
-    pub requester_id: Uuid,
-    pub addressee_id: Uuid,
-    pub status: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = friendships)]
-pub struct NewFriendship {
-    pub requester_id: Uuid,
-    pub addressee_id: Uuid,
-}
-
-#[derive(Debug, Queryable, Selectable)]
 #[diesel(table_name = notifications)]
 #[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct Notification {
@@ -273,14 +254,6 @@ pub struct NewNotification<'a> {
 pub struct UserPresence {
     pub user_id: Uuid,
     pub last_seen_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateFriendRequest {
-    pub email: Option<String>,
-    /// Lets people who already see each other, such as group participants, connect without an email.
-    pub user_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -391,21 +364,6 @@ pub struct RespondToDirectMessageRequest {
     pub accept: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FriendSummary {
-    pub id: Uuid,
-    pub name: String,
-    pub nickname: String,
-    pub email: String,
-    pub avatar_url: Option<String>,
-    pub is_online: bool,
-    /// Hidden (`null`) unless the viewer may see this user's status.
-    pub status: Option<UserStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub friendship_id: Option<Uuid>,
-}
-
 #[derive(Debug, Queryable, Selectable)]
 #[diesel(table_name = users)]
 #[diesel(check_for_backend(diesel::pg::Pg))]
@@ -492,21 +450,6 @@ pub struct UpdateSelfProfileRequest {
     pub nickname: Option<String>,
     pub status: Option<UserStatus>,
     pub status_message: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FriendRequestItem {
-    pub id: Uuid,
-    pub user: FriendSummary,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FriendsResponse {
-    pub friends: Vec<FriendSummary>,
-    pub incoming_requests: Vec<FriendRequestItem>,
 }
 
 #[derive(Debug, Serialize)]

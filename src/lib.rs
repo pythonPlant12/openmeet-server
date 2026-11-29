@@ -19,7 +19,7 @@ use common::http::{cors_layer, with_request_tracing};
 use db::DbPool;
 use sfu::repository::RoomRepository;
 use signaling::handler::websocket_handler;
-use social::{MeetingRecorder, SocialEventHub, social_routes};
+use social::{MeetingRecorder, SocialEventHub};
 use storage::AvatarStorage;
 
 #[derive(Clone)]
@@ -47,7 +47,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/metrics", get(metrics_handler))
         .nest("/admin", admin_routes())
         .nest("/auth", auth::routes())
-        .nest("/social", social_routes())
+        .nest("/social", social::routes())
         .layer(cors_layer());
 
     with_request_tracing(router).with_state(state)

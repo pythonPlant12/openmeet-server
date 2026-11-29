@@ -43,6 +43,26 @@ pub(crate) async fn create_notification(
     Ok(())
 }
 
+/// Deletes the unread notifications of `kind` that `actor_id` caused for `recipient_id`, such as the
+/// notification of a friend request that was withdrawn before it was read. The caller has authorized.
+pub(crate) async fn delete_unread_notifications(
+    conn: &mut AsyncPgConnection,
+    recipient_id: Uuid,
+    actor_id: Uuid,
+    kind: &str,
+) -> Result<(), diesel::result::Error> {
+    diesel::delete(
+        notifications::table
+            .filter(notifications::recipient_id.eq(recipient_id))
+            .filter(notifications::actor_id.eq(actor_id))
+            .filter(notifications::kind.eq(kind))
+            .filter(notifications::read_at.is_null()),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 async fn list_notifications(
     State(state): State<AppState>,
     headers: HeaderMap,

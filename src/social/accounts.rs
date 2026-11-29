@@ -15,8 +15,8 @@ use crate::{
     auth::models::DELETED_USER_ID,
     schema::{
         call_session_members, call_sessions, conversation_members,
-        conversation_message_attachments, conversation_messages, conversations, friendships,
-        revoked_sfu_rooms, users,
+        conversation_message_attachments, conversation_messages, conversations, revoked_sfu_rooms,
+        users,
     },
     social::{
         SocialResource,
@@ -25,6 +25,7 @@ use crate::{
             ConversationError, disconnect_user_from_sfu_rooms, group_successor, internal_error,
             revoke_and_close_sfu_rooms,
         },
+        friends,
         models::NewRevokedSfuRoom,
     },
 };
@@ -99,23 +100,9 @@ async fn delete_account_rows(
         ..DeletedAccount::default()
     };
 
-    deleted.friend_ids = friendships::table
-        .filter(
-            friendships::requester_id
-                .eq(user_id)
-                .or(friendships::addressee_id.eq(user_id)),
-        )
-        .select((friendships::requester_id, friendships::addressee_id))
-        .load::<(Uuid, Uuid)>(conn)
+    deleted.friend_ids = friends::services::delete_user_data(conn, user_id)
         .await?
         .into_iter()
-        .map(|(requester, addressee)| {
-            if requester == user_id {
-                addressee
-            } else {
-                requester
-            }
-        })
         .collect();
 
     let mut doomed: Vec<Uuid> = conversations::table

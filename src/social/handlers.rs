@@ -1,16 +1,12 @@
-use std::collections::HashMap;
-
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    Json,
+    extract::{Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::Response,
-    routing::{delete, get, post},
 };
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
-use diesel_async::{AsyncConnection, RunQueryDsl};
-use serde_json::json;
+use diesel_async::RunQueryDsl;
 use uuid::Uuid;
 
 use crate::{
@@ -19,17 +15,15 @@ use crate::{
         extractors::extract_user_id,
         models::{DELETED_USER_ID, User},
     },
-    schema::{friendships, notifications, user_presence, users},
+    schema::{friendships, user_presence, users},
     social::{
         SocialResource,
         avatars::{AvatarQuery, avatar_response, delete_avatar, store_avatar, user_avatar_url},
-        conversation_routes, create_notification,
+        friends,
         models::{
-            CreateFriendRequest, FriendRequestItem, FriendSummary, FriendsResponse, Friendship,
-            NewFriendship, ProfileRelationship, SearchUsersQuery, UpdateSelfProfileRequest,
-            UserDiscovery, UserDiscoveryResponse, UserPresence, UserProfile, UserStatus,
+            ProfileRelationship, SearchUsersQuery, UpdateSelfProfileRequest, UserDiscovery,
+            UserDiscoveryResponse, UserProfile, UserStatus,
         },
-        notification_routes,
         presence::{self, Relationship},
     },
 };
@@ -44,49 +38,6 @@ pub(super) struct AvatarUpload {
     pub content_type: String,
     pub extension: &'static str,
     pub bytes: Vec<u8>,
-}
-
-pub fn social_routes() -> Router<AppState> {
-    Router::new()
-        .route("/friends", get(list_friends).post(create_friend_request))
-        .route("/friends/{id}", delete(delete_friendship))
-        .route("/friends/{id}/accept", post(accept_friend_request))
-        .route("/users", get(search_users))
-        .route("/users/{id}/profile", get(get_user_profile))
-        .route("/users/{id}/avatar", get(get_user_avatar))
-        .route(
-            "/me/profile",
-            get(get_self_profile).patch(update_self_profile),
-        )
-        .route(
-            "/me/profile/avatar",
-            post(upload_avatar)
-                .delete(remove_avatar)
-                .layer(DefaultBodyLimit::max(MAX_AVATAR_UPLOAD_BYTES)),
-        )
-        .route("/presence", post(update_presence))
-        .route("/events", get(crate::social::social_events_handler))
-        .nest("/notifications", notification_routes())
-        .nest("/badges", crate::social::badges::badge_routes())
-        .route(
-            "/conversations/{id}/call-sessions",
-            post(crate::social::start_call_session),
-        )
-        .nest("/call-sessions", crate::social::call_session_routes())
-        .nest(
-            "/meeting-sessions",
-            crate::social::meetings::meeting_session_routes(),
-        )
-        .nest(
-            "/meeting-rooms",
-            crate::social::meeting_rooms::meeting_room_routes(),
-        )
-        .nest(
-            "/link-previews",
-            crate::social::link_previews::link_preview_routes(),
-        )
-        .nest("/gifs", crate::social::gifs::gif_routes())
-        .nest("/conversations", conversation_routes())
 }
 
 pub async fn search_users(
@@ -154,7 +105,10 @@ pub async fn get_user_profile(
         })?;
     let relationship = if user_id == target_user_id {
         ProfileRelationship::Owner
-    } else if are_friends(&mut conn, user_id, target_user_id).await? {
+    } else if friends::services::are_friends(&mut conn, user_id, target_user_id)
+        .await
+        .map_err(internal_error)?
+    {
         ProfileRelationship::Friend
     } else {
         ProfileRelationship::None
@@ -283,11 +237,11 @@ pub async fn update_self_profile(
         })?;
 
     // Friends see this user's name, nickname, and status in their lists, so refresh them.
-    match accepted_friend_ids(&mut conn, user_id).await {
+    match friends::services::accepted_friend_ids(&mut conn, user_id).await {
         Ok(friend_ids) => state
             .social_events
             .publish(friend_ids, SocialResource::Friends),
-        Err((_, error)) => {
+        Err(error) => {
             tracing::warn!(%error, %user_id, "Failed to notify friends of profile change")
         }
     }
@@ -359,7 +313,10 @@ pub async fn upload_avatar(
     )?))
 }
 
-async fn remove_avatar(State(state): State<AppState>, headers: HeaderMap) -> EmptyResult {
+pub(super) async fn remove_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> EmptyResult {
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let avatar_key = users::table
@@ -389,332 +346,6 @@ async fn remove_avatar(State(state): State<AppState>, headers: HeaderMap) -> Emp
     }
     if let Err(error) = delete_avatar(state.avatar_storage.as_ref(), &avatar_key).await {
         tracing::warn!(%error, %user_id, %avatar_key, "Failed to remove deleted avatar");
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub async fn list_friends(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<FriendsResponse> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-
-    let relationships: Vec<Friendship> = friendships::table
-        .filter(
-            friendships::requester_id
-                .eq(user_id)
-                .or(friendships::addressee_id.eq(user_id)),
-        )
-        .order(friendships::updated_at.desc())
-        .select(Friendship::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
-
-    let related_ids: Vec<Uuid> = relationships
-        .iter()
-        .map(|relationship| {
-            if relationship.requester_id == user_id {
-                relationship.addressee_id
-            } else {
-                relationship.requester_id
-            }
-        })
-        .collect();
-
-    let related_users: Vec<User> = users::table
-        .filter(users::id.eq_any(&related_ids))
-        .select(User::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
-
-    let presence: Vec<UserPresence> = user_presence::table
-        .filter(user_presence::user_id.eq_any(&related_ids))
-        .select(UserPresence::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
-    let last_seen_by_user: HashMap<Uuid, DateTime<Utc>> = presence
-        .into_iter()
-        .map(|entry| (entry.user_id, entry.last_seen_at))
-        .collect();
-    let users_by_id: HashMap<Uuid, (FriendSummary, Option<UserStatus>)> = related_users
-        .into_iter()
-        .map(|user| {
-            let status = UserStatus::from_db_value(&user.status);
-            (user.id, (friend_summary(user, None), status))
-        })
-        .collect();
-
-    let mut friends = Vec::new();
-    let mut incoming_requests = Vec::new();
-    for relationship in relationships {
-        let related_id = if relationship.requester_id == user_id {
-            relationship.addressee_id
-        } else {
-            relationship.requester_id
-        };
-        let Some((mut user, status)) = users_by_id.get(&related_id).cloned() else {
-            continue;
-        };
-        user.friendship_id = Some(relationship.id);
-
-        if relationship.status == "accepted" {
-            if let Some(presence) = status.and_then(|status| {
-                presence::visible_presence(
-                    related_id,
-                    status,
-                    last_seen_by_user.get(&related_id).copied(),
-                    Relationship::FRIEND,
-                )
-            }) {
-                user.status = Some(presence.status);
-                user.is_online = presence.is_online;
-            }
-            friends.push(user);
-        } else if relationship.addressee_id == user_id {
-            if let Some(presence) = status.and_then(|status| {
-                presence::visible_presence(
-                    related_id,
-                    status,
-                    last_seen_by_user.get(&related_id).copied(),
-                    Relationship::INCOMING_FRIEND_REQUEST,
-                )
-            }) {
-                user.status = Some(presence.status);
-                user.is_online = presence.is_online;
-            }
-            incoming_requests.push(FriendRequestItem {
-                id: relationship.id,
-                user,
-                created_at: relationship.created_at,
-            });
-        }
-    }
-
-    Ok(Json(FriendsResponse {
-        friends,
-        incoming_requests,
-    }))
-}
-
-pub async fn create_friend_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<CreateFriendRequest>,
-) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let email = request
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|email| !email.is_empty());
-    let target_query = users::table
-        .filter(users::id.ne(DELETED_USER_ID))
-        .select(User::as_select())
-        .into_boxed();
-    let target_query = match (request.user_id, email) {
-        (Some(target_id), _) => target_query.filter(users::id.eq(target_id)),
-        (None, Some(email)) => target_query.filter(users::email.eq(email)),
-        (None, None) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Email or user ID is required".to_string(),
-            ));
-        }
-    };
-
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    // Unknown targets get the same response as a sent request, so accounts cannot be probed.
-    let target: Option<User> = target_query
-        .first(&mut conn)
-        .await
-        .optional()
-        .map_err(internal_error)?;
-
-    let Some(target) = target.filter(|target| target.id != user_id) else {
-        return Ok(StatusCode::NO_CONTENT);
-    };
-
-    let existing: Option<Friendship> = friendships::table
-        .filter(
-            friendships::requester_id
-                .eq(user_id)
-                .and(friendships::addressee_id.eq(target.id))
-                .or(friendships::requester_id
-                    .eq(target.id)
-                    .and(friendships::addressee_id.eq(user_id))),
-        )
-        .select(Friendship::as_select())
-        .first(&mut conn)
-        .await
-        .optional()
-        .map_err(internal_error)?;
-    if let Some(existing) = existing {
-        let message = if existing.status == "accepted" {
-            "Already friends"
-        } else {
-            "Friend request already pending"
-        };
-        return Err((StatusCode::CONFLICT, message.to_string()));
-    }
-
-    let result = conn
-        .transaction(async move |conn| {
-            let friendship: Friendship = diesel::insert_into(friendships::table)
-                .values(NewFriendship {
-                    requester_id: user_id,
-                    addressee_id: target.id,
-                })
-                .returning(Friendship::as_returning())
-                .get_result(conn)
-                .await?;
-            create_notification(
-                conn,
-                target.id,
-                user_id,
-                "friendRequest",
-                json!({ "friendshipId": friendship.id }),
-            )
-            .await?;
-            Ok(())
-        })
-        .await;
-
-    match result {
-        Ok(_) => {
-            state
-                .social_events
-                .publish([target.id], SocialResource::Notifications);
-            state
-                .social_events
-                .publish([user_id, target.id], SocialResource::Friends);
-            Ok(StatusCode::NO_CONTENT)
-        }
-        Err(diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::UniqueViolation,
-            _,
-        )) => Err((
-            StatusCode::CONFLICT,
-            "Friend request already pending".to_string(),
-        )),
-        Err(diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::CheckViolation,
-            _,
-        )) => Err((
-            StatusCode::BAD_REQUEST,
-            "Invalid friend request".to_string(),
-        )),
-        Err(error) => Err(internal_error(error)),
-    }
-}
-
-pub async fn accept_friend_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(friendship_id): Path<Uuid>,
-) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    let friendship: Friendship = diesel::update(
-        friendships::table
-            .filter(friendships::id.eq(friendship_id))
-            .filter(friendships::addressee_id.eq(user_id))
-            .filter(friendships::status.eq("pending")),
-    )
-    .set((
-        friendships::status.eq("accepted"),
-        friendships::updated_at.eq(Utc::now()),
-    ))
-    .returning(Friendship::as_returning())
-    .get_result(&mut conn)
-    .await
-    .map_err(|error| match error {
-        diesel::result::Error::NotFound => (
-            StatusCode::NOT_FOUND,
-            "Friend request not found".to_string(),
-        ),
-        _ => internal_error(error),
-    })?;
-    state.social_events.publish(
-        [friendship.requester_id, friendship.addressee_id],
-        SocialResource::Friends,
-    );
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub async fn delete_friendship(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(friendship_id): Path<Uuid>,
-) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    let friendship: Friendship = conn
-        .transaction(async move |conn| {
-            let friendship: Friendship = diesel::delete(
-                friendships::table
-                    .filter(friendships::id.eq(friendship_id))
-                    .filter(
-                        friendships::requester_id
-                            .eq(user_id)
-                            .or(friendships::addressee_id.eq(user_id)),
-                    ),
-            )
-            .returning(Friendship::as_returning())
-            .get_result(conn)
-            .await?;
-            if friendship.status == "accepted" {
-                let recipient_id = if friendship.requester_id == user_id {
-                    friendship.addressee_id
-                } else {
-                    friendship.requester_id
-                };
-                create_notification(
-                    conn,
-                    recipient_id,
-                    user_id,
-                    "friendRemoved",
-                    json!({ "friendshipId": friendship.id }),
-                )
-                .await?;
-            } else {
-                diesel::delete(
-                    notifications::table
-                        .filter(notifications::recipient_id.eq(friendship.addressee_id))
-                        .filter(notifications::actor_id.eq(friendship.requester_id))
-                        .filter(notifications::kind.eq("friendRequest"))
-                        .filter(notifications::read_at.is_null()),
-                )
-                .execute(conn)
-                .await?;
-            }
-            Ok(friendship)
-        })
-        .await
-        .map_err(|error: diesel::result::Error| match error {
-            diesel::result::Error::NotFound => {
-                (StatusCode::NOT_FOUND, "Friendship not found".to_string())
-            }
-            _ => internal_error(error),
-        })?;
-
-    tracing::debug!(friendship_id = %friendship.id, user_id = %user_id, "Friendship removed");
-    state.social_events.publish(
-        [friendship.requester_id, friendship.addressee_id],
-        SocialResource::Friends,
-    );
-    if friendship.status == "accepted" {
-        let recipient_id = if friendship.requester_id == user_id {
-            friendship.addressee_id
-        } else {
-            friendship.requester_id
-        };
-        state
-            .social_events
-            .publish([recipient_id], SocialResource::Notifications);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -809,22 +440,6 @@ fn profile_presence_relationship(
     }
 }
 
-fn friend_summary(user: User, presence: Option<presence::VisiblePresence>) -> FriendSummary {
-    FriendSummary {
-        avatar_url: user
-            .avatar_key
-            .as_ref()
-            .map(|key| user_avatar_url(user.id, key)),
-        id: user.id,
-        name: user.name,
-        nickname: user.nickname,
-        email: user.email,
-        is_online: presence.is_some_and(|presence| presence.is_online),
-        status: presence.map(|presence| presence.status),
-        friendship_id: None,
-    }
-}
-
 async fn last_seen_at(
     conn: &mut diesel_async::AsyncPgConnection,
     user_id: Uuid,
@@ -836,32 +451,6 @@ async fn last_seen_at(
         .await
         .optional()
         .map_err(internal_error)
-}
-
-async fn accepted_friend_ids(
-    conn: &mut diesel_async::AsyncPgConnection,
-    user_id: Uuid,
-) -> Result<Vec<Uuid>, (StatusCode, String)> {
-    Ok(friendships::table
-        .filter(friendships::status.eq("accepted"))
-        .filter(
-            friendships::requester_id
-                .eq(user_id)
-                .or(friendships::addressee_id.eq(user_id)),
-        )
-        .select((friendships::requester_id, friendships::addressee_id))
-        .load::<(Uuid, Uuid)>(conn)
-        .await
-        .map_err(internal_error)?
-        .into_iter()
-        .map(|(requester, addressee)| {
-            if requester == user_id {
-                addressee
-            } else {
-                requester
-            }
-        })
-        .collect())
 }
 
 fn normalize_name(value: &str) -> Option<String> {
@@ -962,29 +551,6 @@ pub(super) async fn parse_avatar_upload(
         StatusCode::BAD_REQUEST,
         "Avatar file is required".to_string(),
     ))
-}
-
-async fn are_friends(
-    conn: &mut diesel_async::AsyncPgConnection,
-    first_user_id: Uuid,
-    second_user_id: Uuid,
-) -> Result<bool, (StatusCode, String)> {
-    friendships::table
-        .filter(friendships::status.eq("accepted"))
-        .filter(
-            friendships::requester_id
-                .eq(first_user_id)
-                .and(friendships::addressee_id.eq(second_user_id))
-                .or(friendships::requester_id
-                    .eq(second_user_id)
-                    .and(friendships::addressee_id.eq(first_user_id))),
-        )
-        .select(friendships::id)
-        .first::<Uuid>(conn)
-        .await
-        .optional()
-        .map(|friendship| friendship.is_some())
-        .map_err(internal_error)
 }
 
 async fn has_incoming_friend_request(
