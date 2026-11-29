@@ -14,6 +14,7 @@ use super::{
     serializers::{
         AuthResponse, LoginRequest, RefreshRequest, RegisterRequest, TokenResponse, UserResponse,
     },
+    services::normalize_nickname,
 };
 use crate::{
     AppState,
@@ -64,15 +65,6 @@ pub(super) async fn register(
         access_token,
         refresh_token,
     }))
-}
-
-fn normalize_nickname(value: &str) -> Option<String> {
-    let nickname = value.trim().to_lowercase();
-    ((3..=50).contains(&nickname.len())
-        && nickname.bytes().all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == b'_'
-        }))
-    .then_some(nickname)
 }
 
 // POST /auth/login

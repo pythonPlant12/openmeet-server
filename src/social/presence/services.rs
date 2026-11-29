@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     schema::user_presence,
-    social::{friends, models::UserStatus},
+    social::{friends, users::models::UserStatus},
 };
 
 /// Clients heartbeat presence more often than this, so a newer timestamp means the user is online.
@@ -191,7 +191,7 @@ mod tests {
     use super::{
         PresenceVisibility, Relationship, VisiblePresence, can_see, is_recent, visible_presence,
     };
-    use crate::social::models::UserStatus;
+    use crate::social::users::models::UserStatus;
 
     const STRANGER: Relationship = Relationship {
         is_self: false,

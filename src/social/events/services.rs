@@ -10,7 +10,7 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::{schema::users, social::models::UserStatus};
+use crate::{schema::users, social::users::models::UserStatus};
 
 const EVENT_CAPACITY: usize = 1024;
 

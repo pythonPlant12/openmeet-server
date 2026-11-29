@@ -28,14 +28,9 @@ use crate::{
         direct_message_requests, friendships, revoked_sfu_rooms, users,
     },
     social::{
-        avatars::{AvatarQuery, avatar_response, delete_avatar, store_avatar, user_avatar_url},
         call_sessions::live_calls_for_conversations,
         events::services::SocialResource,
         group_invitations,
-        handlers::{
-            MAX_AVATAR_UPLOAD_BYTES, parse_avatar_upload, user_search_pattern,
-            validated_user_search_query,
-        },
         messages::{
             create_message, create_message_with_attachments, get_message_attachment, list_messages,
             mark_conversation_read, mark_conversation_unread, toggle_message_reaction,
@@ -49,10 +44,18 @@ use crate::{
             JoinGroupByCodeRequest, JoinGroupRequest, NewConversation, NewConversationMember,
             NewDirectMessageRequest, NewRevokedSfuRoom, OpenDirectConversationResponse, PageQuery,
             RespondToDirectMessageRequest, UpdateConversationMemberRoleRequest,
-            UpdateGroupPolicyRequest, UpdateGroupRequest, UserStatus,
+            UpdateGroupPolicyRequest, UpdateGroupRequest,
         },
         presence::services::visible_group_member_presence,
         shared_media::{list_shared_media, shared_media_counts},
+        users::{
+            models::UserStatus,
+            services::{
+                AvatarQuery, MAX_AVATAR_UPLOAD_BYTES, avatar_response, delete_avatar,
+                parse_avatar_upload, store_avatar, user_avatar_url, user_search_pattern,
+                validated_user_search_query,
+            },
+        },
     },
 };
 
@@ -1161,6 +1164,7 @@ async fn get_group_avatar(
         query.size,
     )
     .await
+    .map_err(Into::into)
 }
 
 async fn remove_group_avatar(

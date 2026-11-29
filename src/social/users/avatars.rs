@@ -1,11 +1,13 @@
 //! Avatar storage with thumbnails. Lists render avatars at about 48 CSS pixels, so every stored
 //! avatar has a small square thumbnail next to the original, and full images load only on demand.
 //! The thumbnail key is derived from the original key, so no extra database column is needed.
+//! Uploads are checked here before anything is stored. Groups use the same storage for group avatars.
 
 use std::io::Cursor;
 
 use axum::{
     body::Body,
+    extract::Multipart,
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
@@ -13,7 +15,7 @@ use image::{ImageFormat, ImageReader, Limits, imageops::FilterType};
 use serde::Deserialize;
 
 use crate::{
-    common::http::has_matching_if_none_match, social::handlers::storage_error,
+    common::{ApiError, ApiResult, http::has_matching_if_none_match},
     storage::AvatarStorage,
 };
 
@@ -24,28 +26,32 @@ const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 const THUMBNAIL_JPEG_QUALITY: u8 = 85;
 const CACHE_CONTROL: &str = "private, no-cache, max-age=0, must-revalidate";
 
+const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+/// The request body limit for avatar uploads: the largest avatar plus room for the multipart framing.
+pub(crate) const MAX_AVATAR_UPLOAD_BYTES: usize = MAX_AVATAR_BYTES + 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum AvatarSize {
+pub(crate) enum AvatarSize {
     Thumb,
     #[default]
     Full,
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub struct AvatarQuery {
+pub(crate) struct AvatarQuery {
     #[serde(default)]
-    pub size: AvatarSize,
+    pub(crate) size: AvatarSize,
 }
 
-pub struct Thumbnail {
-    pub content_type: &'static str,
-    pub bytes: Vec<u8>,
+struct Thumbnail {
+    content_type: &'static str,
+    bytes: Vec<u8>,
 }
 
 /// Builds a user avatar URL whose revision changes with every upload, because each upload gets a
 /// new random file name. Clients can then cache avatars by URL without showing stale pictures.
-pub fn user_avatar_url(user_id: uuid::Uuid, avatar_key: &str) -> String {
+pub(crate) fn user_avatar_url(user_id: uuid::Uuid, avatar_key: &str) -> String {
     let revision = avatar_key
         .rsplit('/')
         .next()
@@ -54,13 +60,13 @@ pub fn user_avatar_url(user_id: uuid::Uuid, avatar_key: &str) -> String {
     format!("/social/users/{user_id}/avatar?v={revision}")
 }
 
-pub fn thumbnail_key(avatar_key: &str) -> String {
+fn thumbnail_key(avatar_key: &str) -> String {
     format!("{avatar_key}.thumb")
 }
 
 /// Decodes the upload and renders a center-cropped square thumbnail. Opaque images become JPEG;
 /// images with transparency become PNG so the transparent areas survive.
-pub fn render_thumbnail(bytes: &[u8]) -> anyhow::Result<Thumbnail> {
+fn render_thumbnail(bytes: &[u8]) -> anyhow::Result<Thumbnail> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
@@ -92,21 +98,21 @@ pub fn render_thumbnail(bytes: &[u8]) -> anyhow::Result<Thumbnail> {
 
 /// Stores an uploaded avatar and its thumbnail. Undecodable images are rejected before anything
 /// is written, and a failed thumbnail write removes the original so no half-stored avatar remains.
-pub async fn store_avatar(
+pub(crate) async fn store_avatar(
     storage: &dyn AvatarStorage,
     key: &str,
     content_type: &str,
     bytes: Vec<u8>,
-) -> Result<(), (StatusCode, String)> {
+) -> ApiResult<()> {
     let source = bytes.clone();
     let thumbnail = tokio::task::spawn_blocking(move || render_thumbnail(&source))
         .await
         .map_err(|error| storage_error(error.into()))?
         .map_err(|error| {
             tracing::warn!(%error, "Rejected undecodable avatar upload");
-            (
+            ApiError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Avatar image could not be read".to_string(),
+                "Avatar image could not be read",
             )
         })?;
 
@@ -127,7 +133,7 @@ pub async fn store_avatar(
 }
 
 /// Removes an avatar and its thumbnail. Both deletes run so one failure does not leak the other.
-pub async fn delete_avatar(storage: &dyn AvatarStorage, key: &str) -> anyhow::Result<()> {
+pub(crate) async fn delete_avatar(storage: &dyn AvatarStorage, key: &str) -> anyhow::Result<()> {
     let original = storage.delete(key).await;
     let thumbnail = storage.delete(&thumbnail_key(key)).await;
     original.and(thumbnail)
@@ -135,12 +141,12 @@ pub async fn delete_avatar(storage: &dyn AvatarStorage, key: &str) -> anyhow::Re
 
 /// Serves an avatar in the requested size with an ETag. Avatars stored before thumbnails existed
 /// get their thumbnail rendered and saved on first request.
-pub async fn avatar_response(
+pub(crate) async fn avatar_response(
     storage: &dyn AvatarStorage,
     headers: &HeaderMap,
     avatar_key: &str,
     size: AvatarSize,
-) -> Result<Response, (StatusCode, String)> {
+) -> ApiResult<Response> {
     let etag = match size {
         AvatarSize::Full => format!("\"{avatar_key}\""),
         AvatarSize::Thumb => format!("\"{}\"", thumbnail_key(avatar_key)),
@@ -151,7 +157,7 @@ pub async fn avatar_response(
             .header(header::ETAG, etag)
             .header(header::CACHE_CONTROL, CACHE_CONTROL)
             .body(Body::empty())
-            .map_err(internal_error);
+            .map_err(ApiError::internal);
     }
 
     let (content_type, bytes) = match size {
@@ -171,13 +177,13 @@ pub async fn avatar_response(
         .header(header::ETAG, etag)
         .header(header::CACHE_CONTROL, CACHE_CONTROL)
         .body(Body::from(bytes))
-        .map_err(internal_error)
+        .map_err(ApiError::internal)
 }
 
 async fn backfill_thumbnail(
     storage: &dyn AvatarStorage,
     avatar_key: &str,
-) -> Result<(String, Vec<u8>), (StatusCode, String)> {
+) -> ApiResult<(String, Vec<u8>)> {
     let original = storage.download(avatar_key).await.map_err(storage_error)?;
     let source = original.bytes.clone();
     let rendered = tokio::task::spawn_blocking(move || render_thumbnail(&source))
@@ -204,11 +210,100 @@ async fn backfill_thumbnail(
     Ok((thumbnail.content_type.to_string(), thumbnail.bytes))
 }
 
-fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
-    tracing::error!("Avatar response error: {error}");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Request failed".to_string(),
+/// An avatar upload that passed the type, size, and signature checks.
+pub(crate) struct AvatarUpload {
+    pub(crate) content_type: String,
+    pub(crate) extension: &'static str,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Reads the one `avatar` field of a multipart upload and checks its type, size, and signature before
+/// anything is stored.
+pub(crate) async fn parse_avatar_upload(mut multipart: Multipart) -> ApiResult<AvatarUpload> {
+    let mut avatar = None;
+
+    while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
+        if field.name() != Some("avatar") || avatar.is_some() {
+            return Err(ApiError::bad_request("Submit exactly one avatar file"));
+        }
+        let content_type = field.content_type().map(str::to_owned).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Avatar content type is required",
+            )
+        })?;
+        let extension = avatar_extension(&content_type).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Avatar must be a JPEG, PNG, WebP, or GIF image",
+            )
+        })?;
+        let bytes = field.bytes().await.map_err(multipart_error)?;
+        if !valid_avatar_size(bytes.len()) {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Avatar must be between 1 byte and 5 MiB",
+            ));
+        }
+        if !has_image_signature(&content_type, &bytes) {
+            return Err(ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Avatar contents do not match its image type",
+            ));
+        }
+        avatar = Some(AvatarUpload {
+            content_type,
+            extension,
+            bytes: bytes.to_vec(),
+        });
+    }
+
+    avatar.ok_or_else(|| ApiError::bad_request("Avatar file is required"))
+}
+
+fn avatar_extension(content_type: &str) -> Option<&'static str> {
+    match image_media_type(content_type).as_str() {
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+fn has_image_signature(content_type: &str, bytes: &[u8]) -> bool {
+    match image_media_type(content_type).as_str() {
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        _ => false,
+    }
+}
+
+fn valid_avatar_size(size: usize) -> bool {
+    (1..=MAX_AVATAR_BYTES).contains(&size)
+}
+
+fn image_media_type(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn multipart_error(error: axum::extract::multipart::MultipartError) -> ApiError {
+    tracing::warn!(%error, "Invalid avatar upload");
+    ApiError::bad_request("Invalid avatar upload")
+}
+
+fn storage_error(error: anyhow::Error) -> ApiError {
+    tracing::error!(%error, "Avatar storage error");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Avatar storage is unavailable",
     )
 }
 
@@ -216,7 +311,10 @@ fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
 mod tests {
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
-    use super::{THUMBNAIL_SIZE, render_thumbnail, thumbnail_key};
+    use super::{
+        MAX_AVATAR_BYTES, THUMBNAIL_SIZE, avatar_extension, has_image_signature, render_thumbnail,
+        thumbnail_key, valid_avatar_size,
+    };
 
     fn encode(image: DynamicImage, format: ImageFormat) -> Vec<u8> {
         let mut bytes = std::io::Cursor::new(Vec::new());
@@ -275,5 +373,36 @@ mod tests {
             thumbnail_key("avatars/user/one.png"),
             "avatars/user/one.png.thumb"
         );
+    }
+
+    #[test]
+    fn limits_avatar_content_types() {
+        assert_eq!(avatar_extension("image/png"), Some("png"));
+        assert_eq!(avatar_extension("image/svg+xml"), None);
+        assert_eq!(avatar_extension("application/octet-stream"), None);
+    }
+
+    #[test]
+    fn accepts_avatar_files_through_five_mebibytes() {
+        assert!(valid_avatar_size(1));
+        assert!(valid_avatar_size(MAX_AVATAR_BYTES));
+        assert!(!valid_avatar_size(0));
+        assert!(!valid_avatar_size(MAX_AVATAR_BYTES + 1));
+    }
+
+    #[test]
+    fn rejects_mime_declared_images_without_matching_signatures() {
+        assert!(has_image_signature("image/png", b"\x89PNG\r\n\x1a\n"));
+        assert!(!has_image_signature("image/png", b"not an image"));
+        assert!(has_image_signature("image/webp", b"RIFFxxxxWEBP"));
+    }
+
+    #[test]
+    fn accepts_image_content_type_parameters() {
+        assert_eq!(avatar_extension("image/png; charset=binary"), Some("png"));
+        assert!(has_image_signature(
+            "image/png; charset=binary",
+            b"\x89PNG\r\n\x1a\nimage data"
+        ));
     }
 }

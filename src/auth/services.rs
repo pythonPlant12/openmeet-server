@@ -1,8 +1,13 @@
+use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use uuid::Uuid;
 
 use super::{CurrentUser, JwtConfig, models::User};
-use crate::{db::DbPool, schema::users};
+use crate::{
+    db::DbPool,
+    schema::{refresh_tokens, users},
+};
 
 /// Why [`authenticate`] refused an access token.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +36,55 @@ pub(crate) async fn authenticate(
         .await
         .map_err(|_| TokenRejection::Invalid)?;
     Ok((CurrentUser::new(user.id), user))
+}
+
+/// The nickname in its stored form: trimmed and lowercased. `None` unless it is 3 to 50 lowercase
+/// letters, digits, or underscores. Registration and profile edits both apply this rule.
+pub(crate) fn normalize_nickname(value: &str) -> Option<String> {
+    let nickname = value.trim().to_lowercase();
+    ((3..=50).contains(&nickname.len())
+        && nickname.bytes().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == b'_'
+        }))
+    .then_some(nickname)
+}
+
+/// Gives the user `role`, which must name a row in `roles`. The caller has authorized the change.
+pub(crate) async fn set_role(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    role: &str,
+) -> QueryResult<()> {
+    diesel::update(users::table.find(user_id))
+        .set((
+            users::role.eq(role),
+            users::updated_at.eq(Utc::now().naive_utc()),
+        ))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Deletes the user's refresh tokens, so they are signed out when their current access token expires.
+/// The caller has authorized it.
+pub(crate) async fn end_sessions(conn: &mut AsyncPgConnection, user_id: Uuid) -> QueryResult<()> {
+    diesel::delete(refresh_tokens::table.filter(refresh_tokens::user_id.eq(user_id)))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Deletes the user's account row, and with it their refresh tokens, for account deletion. The caller
+/// has authorized the deletion, removed the rows that still reference the user, and runs this last
+/// inside its transaction.
+pub(crate) async fn delete_user_data(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+) -> QueryResult<()> {
+    diesel::delete(users::table.find(user_id))
+        .execute(conn)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]

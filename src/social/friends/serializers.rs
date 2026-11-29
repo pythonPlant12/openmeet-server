@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::social::models::UserStatus;
+use crate::social::users::models::UserStatus;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

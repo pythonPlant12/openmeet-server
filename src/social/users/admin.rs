@@ -1,63 +1,44 @@
+//! The user-management admin API: list users, change a user's role, and delete an account. Every route
+//! needs `admin.access`; role changes need `admin.users.manage` and deletion needs `admin.users.delete`.
+//! An admin manages only users whose roles hold nothing the admin lacks.
+
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
+    routing::{get, patch},
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use diesel::{dsl::count_star, prelude::*};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{ApiResult, internal_error};
+use super::{
+    deletion::delete_account,
+    serializers::{ManagedUserResponse, UpdateUserRequest, UsersPage, UsersQuery},
+};
 use crate::{
     AppState,
     auth::{
-        self,
+        self, AdminUser,
         models::DELETED_USER_ID,
         permissions::{models::Permission, services::role_permission_keys},
     },
-    schema::{refresh_tokens, roles, user_presence, users},
-    social::delete_account,
+    common::{ApiError, ApiResult},
+    schema::{roles, user_presence, users},
 };
 
 const DEFAULT_PAGE_SIZE: i64 = 25;
 const MAX_PAGE_SIZE: i64 = 100;
 const MAX_SEARCH_LENGTH: usize = 100;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct UsersQuery {
-    search: Option<String>,
-    role: Option<String>,
-    page: Option<i64>,
-    page_size: Option<i64>,
+pub(crate) fn admin_routes() -> Router<AppState> {
+    Router::new()
+        .route("/users", get(list_users))
+        .route("/users/{id}", patch(update_user).delete(delete_user))
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct UsersPage {
-    users: Vec<AdminUser>,
-    total: i64,
-    page: i64,
-    page_size: i64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct AdminUser {
-    id: Uuid,
-    email: String,
-    name: String,
-    nickname: String,
-    role: String,
-    status: String,
-    /// `users.created_at` is a naive UTC timestamp.
-    created_at: NaiveDateTime,
-    last_seen_at: Option<DateTime<Utc>>,
-}
-
-type AdminUserRow = (
+type ManagedUserRow = (
     Uuid,
     String,
     String,
@@ -68,8 +49,8 @@ type AdminUserRow = (
     Option<DateTime<Utc>>,
 );
 
-impl From<AdminUserRow> for AdminUser {
-    fn from(row: AdminUserRow) -> Self {
+impl From<ManagedUserRow> for ManagedUserResponse {
+    fn from(row: ManagedUserRow) -> Self {
         let (id, email, name, nickname, role, status, created_at, last_seen_at) = row;
         Self {
             id,
@@ -84,7 +65,7 @@ impl From<AdminUserRow> for AdminUser {
     }
 }
 
-macro_rules! admin_user_columns {
+macro_rules! managed_user_columns {
     () => {
         (
             users::id,
@@ -100,12 +81,12 @@ macro_rules! admin_user_columns {
 }
 
 // GET /admin/users
-pub(super) async fn list_users(
+async fn list_users(
     State(state): State<AppState>,
-    _admin: auth::AdminUser,
+    _admin: AdminUser,
     Query(query): Query<UsersQuery>,
-) -> ApiResult<UsersPage> {
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+) -> ApiResult<Json<UsersPage>> {
+    let mut conn = state.pool.get().await?;
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query
         .page_size
@@ -144,18 +125,16 @@ pub(super) async fn list_users(
     let total = filtered()
         .select(count_star())
         .get_result(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     let users = filtered()
-        .select(admin_user_columns!())
+        .select(managed_user_columns!())
         .order((users::created_at.desc(), users::id.asc()))
         .limit(page_size)
         .offset((page - 1) * page_size)
-        .load::<AdminUserRow>(&mut conn)
-        .await
-        .map_err(internal_error)?
+        .load::<ManagedUserRow>(&mut conn)
+        .await?
         .into_iter()
-        .map(AdminUser::from)
+        .map(ManagedUserResponse::from)
         .collect();
 
     Ok(Json(UsersPage {
@@ -166,25 +145,17 @@ pub(super) async fn list_users(
     }))
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct UpdateUserRequest {
-    role: String,
-}
-
 // PATCH /admin/users/{id}
-pub(super) async fn update_user(
+async fn update_user(
     State(state): State<AppState>,
-    admin: auth::AdminUser,
+    admin: AdminUser,
     Path(user_id): Path<Uuid>,
     Json(request): Json<UpdateUserRequest>,
-) -> ApiResult<AdminUser> {
+) -> ApiResult<Json<ManagedUserResponse>> {
     admin.require(Permission::AdminUsersManage)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
     if admin.id() == user_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "You cannot change your own role".to_string(),
-        ));
+        return Err(ApiError::bad_request("You cannot change your own role"));
     }
 
     let current_role = managed_user_role(&mut conn, user_id).await?;
@@ -192,61 +163,44 @@ pub(super) async fn update_user(
         roles::table.filter(roles::name.eq(&request.role)),
     ))
     .get_result(&mut conn)
-    .await
-    .map_err(internal_error)?;
+    .await?;
     if !role_exists {
-        return Err((StatusCode::BAD_REQUEST, "Role does not exist".to_string()));
+        return Err(ApiError::bad_request("Role does not exist"));
     }
 
     // Only manage users whose current and new roles hold nothing the admin lacks.
-    let current_permissions = role_permission_keys(&mut conn, &current_role)
-        .await
-        .map_err(internal_error)?;
-    let new_permissions = role_permission_keys(&mut conn, &request.role)
-        .await
-        .map_err(internal_error)?;
+    let current_permissions = role_permission_keys(&mut conn, &current_role).await?;
+    let new_permissions = role_permission_keys(&mut conn, &request.role).await?;
     admin.require_all(&current_permissions)?;
     admin.require_all(&new_permissions)?;
 
-    diesel::update(users::table.find(user_id))
-        .set((
-            users::role.eq(&request.role),
-            users::updated_at.eq(Utc::now().naive_utc()),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(internal_error)?;
+    auth::services::set_role(&mut conn, user_id, &request.role).await?;
     if !new_permissions
         .iter()
         .any(|key| key == Permission::AppLogin.key())
     {
-        end_sessions(&mut conn, user_id).await?;
+        auth::services::end_sessions(&mut conn, user_id).await?;
     }
     tracing::info!(admin_id = %admin.id(), %user_id, role = %request.role, "Admin changed user role");
 
-    load_user(&mut conn, user_id).await.map(Json)
+    Ok(Json(load_user(&mut conn, user_id).await?))
 }
 
 // DELETE /admin/users/{id}
-pub(super) async fn delete_user(
+async fn delete_user(
     State(state): State<AppState>,
-    admin: auth::AdminUser,
+    admin: AdminUser,
     Path(user_id): Path<Uuid>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> ApiResult<StatusCode> {
     admin.require(Permission::AdminUsersDelete)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
     if admin.id() == user_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "You cannot delete your own account".to_string(),
-        ));
+        return Err(ApiError::bad_request("You cannot delete your own account"));
     }
 
     // Only delete users whose role holds nothing the admin lacks, as for role changes.
     let role = managed_user_role(&mut conn, user_id).await?;
-    let permissions = role_permission_keys(&mut conn, &role)
-        .await
-        .map_err(internal_error)?;
+    let permissions = role_permission_keys(&mut conn, &role).await?;
     admin.require_all(&permissions)?;
     drop(conn);
 
@@ -256,45 +210,28 @@ pub(super) async fn delete_user(
 }
 
 /// The role of a user the admin panel may manage. The deleted user placeholder is not one.
-async fn managed_user_role(
-    conn: &mut AsyncPgConnection,
-    user_id: Uuid,
-) -> Result<String, (StatusCode, String)> {
+async fn managed_user_role(conn: &mut AsyncPgConnection, user_id: Uuid) -> ApiResult<String> {
     users::table
         .find(user_id)
         .filter(users::id.ne(DELETED_USER_ID))
         .select(users::role)
         .first(conn)
         .await
-        .optional()
-        .map_err(internal_error)?
-        .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))
-}
-
-/// Deletes refresh tokens so the user is signed out when the current access token expires.
-async fn end_sessions(
-    conn: &mut AsyncPgConnection,
-    user_id: Uuid,
-) -> Result<(), (StatusCode, String)> {
-    diesel::delete(refresh_tokens::table.filter(refresh_tokens::user_id.eq(user_id)))
-        .execute(conn)
-        .await
-        .map(|_| ())
-        .map_err(internal_error)
+        .optional()?
+        .ok_or_else(|| ApiError::not_found("User not found"))
 }
 
 async fn load_user(
     conn: &mut AsyncPgConnection,
     user_id: Uuid,
-) -> Result<AdminUser, (StatusCode, String)> {
+) -> QueryResult<ManagedUserResponse> {
     users::table
         .left_join(user_presence::table.on(user_presence::user_id.eq(users::id)))
         .filter(users::id.eq(user_id))
-        .select(admin_user_columns!())
-        .first::<AdminUserRow>(conn)
+        .select(managed_user_columns!())
+        .first::<ManagedUserRow>(conn)
         .await
-        .map(AdminUser::from)
-        .map_err(internal_error)
+        .map(ManagedUserResponse::from)
 }
 
 fn escape_like(value: &str) -> String {

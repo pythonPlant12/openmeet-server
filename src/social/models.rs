@@ -1,12 +1,15 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::schema::{
-    call_session_members, call_sessions, conversation_members, conversation_message_attachments,
-    conversation_messages, conversations, direct_message_requests, group_invitations,
-    revoked_sfu_rooms, users,
+use crate::{
+    schema::{
+        call_session_members, call_sessions, conversation_members,
+        conversation_message_attachments, conversation_messages, conversations,
+        direct_message_requests, group_invitations, revoked_sfu_rooms,
+    },
+    social::users::models::UserStatus,
 };
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -227,11 +230,6 @@ pub struct NewDirectMessageRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct SearchUsersQuery {
-    pub query: String,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RespondToCallSessionRequest {
     pub accept: bool,
@@ -332,94 +330,6 @@ pub struct UpdateConversationMemberRoleRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RespondToDirectMessageRequest {
     pub accept: bool,
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = users)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct UserDiscovery {
-    pub id: Uuid,
-    pub name: String,
-    pub nickname: String,
-    pub avatar_key: Option<String>,
-}
-
-/// People search exposes public identity only; emails stay private.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserDiscoveryResponse {
-    pub id: Uuid,
-    pub name: String,
-    pub nickname: String,
-    pub avatar_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ProfileRelationship {
-    Owner,
-    Friend,
-    /// Not friends: only public fields are filled in.
-    None,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum UserStatus {
-    Available,
-    Away,
-    DoNotDisturb,
-    Sleeping,
-    /// Appear offline: other people never see this user as online.
-    Offline,
-}
-
-impl UserStatus {
-    pub fn as_db_value(self) -> &'static str {
-        match self {
-            Self::Available => "available",
-            Self::Away => "away",
-            Self::DoNotDisturb => "do_not_disturb",
-            Self::Sleeping => "sleeping",
-            Self::Offline => "offline",
-        }
-    }
-
-    pub fn from_db_value(value: &str) -> Option<Self> {
-        match value {
-            "available" => Some(Self::Available),
-            "away" => Some(Self::Away),
-            "do_not_disturb" => Some(Self::DoNotDisturb),
-            "sleeping" => Some(Self::Sleeping),
-            "offline" => Some(Self::Offline),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserProfile {
-    pub id: Uuid,
-    pub name: String,
-    pub nickname: String,
-    pub email: String,
-    pub avatar_url: Option<String>,
-    pub status: UserStatus,
-    pub status_message: String,
-    pub created_at: NaiveDateTime,
-    pub last_seen_at: Option<DateTime<Utc>>,
-    pub is_online: bool,
-    pub relationship: ProfileRelationship,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateSelfProfileRequest {
-    pub name: Option<String>,
-    pub nickname: Option<String>,
-    pub status: Option<UserStatus>,
-    pub status_message: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -720,7 +630,6 @@ pub struct DirectMessageRequestResponse {
 mod tests {
     use super::{
         CreateGroupRequest, GroupCodeInfoRequest, JoinGroupByCodeRequest, MessageReplyPreview,
-        UserStatus,
     };
     use uuid::Uuid;
 
@@ -756,33 +665,6 @@ mod tests {
                 "group_code": "calm-harbor-123abc"
             }))
             .is_err()
-        );
-    }
-
-    #[test]
-    fn validates_persisted_user_statuses() {
-        assert_eq!(
-            UserStatus::from_db_value("available"),
-            Some(UserStatus::Available)
-        );
-        assert_eq!(UserStatus::from_db_value("away"), Some(UserStatus::Away));
-        assert_eq!(
-            UserStatus::from_db_value("do_not_disturb"),
-            Some(UserStatus::DoNotDisturb)
-        );
-        assert_eq!(
-            UserStatus::from_db_value("offline"),
-            Some(UserStatus::Offline)
-        );
-        assert_eq!(UserStatus::from_db_value("busy"), None);
-        assert_eq!(UserStatus::from_db_value("doNotDisturb"), None);
-    }
-
-    #[test]
-    fn serializes_user_statuses_for_profile_api() {
-        assert_eq!(
-            serde_json::to_value(UserStatus::DoNotDisturb).unwrap(),
-            "doNotDisturb"
         );
     }
 

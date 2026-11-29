@@ -27,11 +27,10 @@ use crate::{
     rooms::meetings::services::{is_valid_room_id, room_policies},
     schema::{call_read_states, call_sessions, meeting_participants, meeting_sessions, users},
     social::{
-        UserStatus,
         events::services::SocialResource,
         missed_call_sql,
         presence::services::{Relationship, can_see, visibility_for},
-        user_avatar_url,
+        users::{models::UserStatus, services::user_avatar_url},
     },
 };
 

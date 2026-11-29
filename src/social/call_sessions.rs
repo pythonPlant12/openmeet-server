@@ -23,7 +23,6 @@ use crate::{
     db::DbPool,
     schema::{call_session_members, call_sessions, conversation_members, conversations, users},
     social::{
-        avatars::user_avatar_url,
         conversations::group_avatar_url,
         events::services::{AlertCallKind, SocialAlert, SocialResource},
         models::{
@@ -31,6 +30,7 @@ use crate::{
             CallSessionStartResponse, Conversation, IncomingCallSessionResponse, LiveCallResponse,
             NewCallSession, NewCallSessionMember, RespondToCallSessionRequest,
         },
+        users::services::user_avatar_url,
     },
 };
 

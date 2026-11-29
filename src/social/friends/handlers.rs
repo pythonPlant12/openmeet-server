@@ -27,14 +27,13 @@ use crate::{
     common::{ApiError, ApiResult},
     schema::{friendships, user_presence, users},
     social::{
-        avatars::user_avatar_url,
         events::services::SocialResource,
-        models::UserStatus,
         notifications::services::{create_notification, delete_unread_notifications},
         presence::{
             models::UserPresence,
             services::{Relationship, visible_presence},
         },
+        users::{models::UserStatus, services::user_avatar_url},
     },
 };
 

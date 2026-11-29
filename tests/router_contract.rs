@@ -446,6 +446,10 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         get("/social/meeting-sessions/not-a-uuid"),
         post("/social/meeting-sessions/not-a-uuid/read", "{}"),
         post("/social/meeting-sessions/not-a-uuid/unread", "{}"),
+        get("/social/users"),
+        get("/social/users/not-a-uuid/profile"),
+        get("/social/users/not-a-uuid/avatar?size=huge"),
+        patch("/social/me/profile", "{"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -591,6 +595,15 @@ async fn database_failures_return_the_shared_500_body() {
         get("/admin/overview"),
         get("/admin/roles"),
         delete("/admin/roles/contract"),
+        get("/admin/users"),
+        patch(format!("/admin/users/{id}"), r#"{"role":"user"}"#),
+        delete(format!("/admin/users/{id}")),
+        get("/social/users?query=ada"),
+        get(format!("/social/users/{id}/profile")),
+        get(format!("/social/users/{id}/avatar")),
+        get("/social/me/profile"),
+        patch("/social/me/profile", "{}"),
+        delete("/social/me/profile/avatar"),
         get("/social/friends"),
         post("/social/friends", r#"{"email":"ada@example.com"}"#),
         delete(format!("/social/friends/{id}")),
@@ -645,6 +658,18 @@ async fn friend_requests_need_an_email_or_a_user_id() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_text(response).await, "Email or user ID is required");
+}
+
+/// The upload is checked before the database, so a request without an avatar file never reaches it.
+#[tokio::test]
+async fn avatar_uploads_need_an_avatar_file() {
+    let router = test_router();
+    let route = multipart("/social/me/profile/avatar");
+
+    let response = send(&router, request(&route, Some(&access_token()))).await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_text(response).await, "Avatar file is required");
 }
 
 /// A link that is not a public web URL is refused before any network request.

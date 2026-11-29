@@ -1,15 +1,9 @@
-//! Admin API for the openmeet-admin panel. Every route needs the `admin.access` permission; routes that
-//! change users or roles also need the matching manage permission, and deleting a user needs `admin.users.delete`.
+//! Admin API for the openmeet-admin panel. Every route needs the `admin.access` permission; features mount
+//! their own admin routes here, and each checks the further permission it needs.
 
-mod accounts;
 mod overview;
 
-use axum::{
-    Json, Router,
-    extract::State,
-    http::StatusCode,
-    routing::{get, patch},
-};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use serde::Serialize;
@@ -20,6 +14,7 @@ use crate::{
     auth::{self, AdminUser},
     rooms,
     schema::users,
+    social,
 };
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
@@ -28,11 +23,7 @@ pub fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/me", get(me))
         .route("/overview", get(overview::get_overview))
-        .route("/users", get(accounts::list_users))
-        .route(
-            "/users/{id}",
-            patch(accounts::update_user).delete(accounts::delete_user),
-        )
+        .merge(social::users::admin_routes())
         .merge(auth::permissions::admin_routes())
         .merge(rooms::meetings::admin_routes())
 }

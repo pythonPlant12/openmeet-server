@@ -28,7 +28,6 @@ use crate::{
         conversation_messages, conversation_read_states, conversations, message_reactions, users,
     },
     social::{
-        avatars::user_avatar_url,
         conversations::group_avatar_url,
         events::services::{SocialAlert, SocialResource},
         models::{
@@ -39,6 +38,7 @@ use crate::{
             NewConversationMessage, NewConversationMessageAttachment, ToggleMessageReactionRequest,
             VoiceMessageDetails,
         },
+        users::services::user_avatar_url,
     },
     storage::AvatarStorage,
 };

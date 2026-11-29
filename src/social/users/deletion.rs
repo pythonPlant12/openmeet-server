@@ -1,18 +1,24 @@
-//! Account deletion. Direct conversations and groups with no other member go with the account. Groups it owns pass
-//! to the next member, as when an owner leaves. Its messages and calls in the remaining groups move to the
-//! placeholder account, so other members keep their history.
+//! Account deletion, the coordinator that runs every owner's cleanup in one transaction. Direct
+//! conversations and groups with no other member go with the account. Groups it owns pass to the next
+//! member, as when an owner leaves. Its messages and calls in the remaining groups move to the placeholder
+//! account, so other members keep their history.
+//!
+//! Owners that have moved to the feature layout delete their rows through their `delete_user_data`
+//! service. The conversation, message, group, and call writes below stay inline until those features
+//! move and add their own services.
 
 use std::collections::HashSet;
 
-use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
+use super::avatars::delete_avatar;
 use crate::{
     AppState,
-    auth::models::DELETED_USER_ID,
+    auth::{self, models::DELETED_USER_ID},
+    common::{ApiError, ApiResult},
     rooms::{history, meetings},
     schema::{
         call_session_members, call_sessions, conversation_members,
@@ -20,10 +26,8 @@ use crate::{
         users,
     },
     social::{
-        avatars::delete_avatar,
         conversations::{
-            ConversationError, disconnect_user_from_sfu_rooms, group_successor, internal_error,
-            revoke_and_close_sfu_rooms,
+            disconnect_user_from_sfu_rooms, group_successor, revoke_and_close_sfu_rooms,
         },
         events::services::SocialResource,
         friends,
@@ -50,15 +54,15 @@ struct DeletedAccount {
 
 /// Deletes the account and everything that belongs only to it. Fails with 404 for an unknown account or the
 /// placeholder account.
-pub async fn delete_account(state: &AppState, user_id: Uuid) -> Result<(), (StatusCode, String)> {
+/// The caller has authorized the deletion.
+pub(super) async fn delete_account(state: &AppState, user_id: Uuid) -> ApiResult<()> {
     if user_id == DELETED_USER_ID {
         return Err(user_not_found());
     }
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
     let deleted = conn
         .transaction(async move |conn| delete_account_rows(conn, user_id).await)
-        .await
-        .map_err(ConversationError::into_api_error)?;
+        .await?;
 
     revoke_and_close_sfu_rooms(state, &deleted.revoked_room_ids).await;
     disconnect_user_from_sfu_rooms(state, &deleted.left_room_ids, user_id).await;
@@ -88,7 +92,7 @@ pub async fn delete_account(state: &AppState, user_id: Uuid) -> Result<(), (Stat
 async fn delete_account_rows(
     conn: &mut AsyncPgConnection,
     user_id: Uuid,
-) -> Result<DeletedAccount, ConversationError> {
+) -> ApiResult<DeletedAccount> {
     let avatar_key: Option<String> = users::table
         .find(user_id)
         .select(users::avatar_key)
@@ -207,9 +211,7 @@ async fn delete_account_rows(
         .set(conversations::creator_id.eq(DELETED_USER_ID))
         .execute(conn)
         .await?;
-    diesel::delete(users::table.find(user_id))
-        .execute(conn)
-        .await?;
+    auth::services::delete_user_data(conn, user_id).await?;
 
     deleted.conversation_recipients.remove(&user_id);
     deleted.call_recipients.remove(&user_id);
@@ -221,7 +223,7 @@ async fn delete_conversations(
     conn: &mut AsyncPgConnection,
     conversation_ids: &[Uuid],
     deleted: &mut DeletedAccount,
-) -> Result<(), ConversationError> {
+) -> ApiResult<()> {
     if conversation_ids.is_empty() {
         return Ok(());
     }
@@ -281,6 +283,6 @@ async fn delete_conversations(
     Ok(())
 }
 
-fn user_not_found() -> (StatusCode, String) {
-    (StatusCode::NOT_FOUND, "User not found".to_string())
+fn user_not_found() -> ApiError {
+    ApiError::not_found("User not found")
 }

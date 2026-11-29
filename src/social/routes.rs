@@ -1,35 +1,15 @@
-use axum::{
-    Router,
-    extract::DefaultBodyLimit,
-    routing::{get, post},
-};
+use axum::{Router, routing::post};
 
 use super::{
-    badges, call_session_routes, conversation_routes, events, friends, gifs,
-    handlers::{
-        MAX_AVATAR_UPLOAD_BYTES, get_self_profile, get_user_avatar, get_user_profile,
-        remove_avatar, search_users, update_self_profile, upload_avatar,
-    },
-    link_previews, notifications, presence, start_call_session,
+    badges, call_session_routes, conversation_routes, events, friends, gifs, link_previews,
+    notifications, presence, start_call_session, users,
 };
 use crate::AppState;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .nest("/friends", friends::routes())
-        .route("/users", get(search_users))
-        .route("/users/{id}/profile", get(get_user_profile))
-        .route("/users/{id}/avatar", get(get_user_avatar))
-        .route(
-            "/me/profile",
-            get(get_self_profile).patch(update_self_profile),
-        )
-        .route(
-            "/me/profile/avatar",
-            post(upload_avatar)
-                .delete(remove_avatar)
-                .layer(DefaultBodyLimit::max(MAX_AVATAR_UPLOAD_BYTES)),
-        )
+        .merge(users::routes())
         .nest("/presence", presence::routes())
         .nest("/events", events::routes())
         .nest("/notifications", notifications::routes())
