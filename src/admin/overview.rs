@@ -9,7 +9,7 @@ use crate::{
     AppState,
     auth::{self, models::DELETED_USER_ID},
     schema::{conversation_messages, meeting_participants, meeting_sessions, user_presence, users},
-    social::ONLINE_WINDOW_SECONDS,
+    social::presence::services::ONLINE_WINDOW_SECONDS,
 };
 
 #[derive(Debug, Serialize)]

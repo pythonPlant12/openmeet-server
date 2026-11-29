@@ -27,6 +27,7 @@ use crate::{
         events::services::SocialResource,
         friends,
         models::NewRevokedSfuRoom,
+        presence,
     },
 };
 
@@ -104,6 +105,7 @@ async fn delete_account_rows(
         .await?
         .into_iter()
         .collect();
+    presence::services::delete_user_data(conn, user_id).await?;
 
     let mut doomed: Vec<Uuid> = conversations::table
         .filter(conversations::kind.eq("direct"))

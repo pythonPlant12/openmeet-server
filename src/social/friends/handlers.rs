@@ -29,9 +29,12 @@ use crate::{
     social::{
         avatars::user_avatar_url,
         events::services::SocialResource,
-        models::{UserPresence, UserStatus},
+        models::UserStatus,
         notifications::{create_notification, delete_unread_notifications},
-        presence::{self, Relationship},
+        presence::{
+            models::UserPresence,
+            services::{Relationship, visible_presence},
+        },
     },
 };
 
@@ -98,7 +101,7 @@ pub(super) async fn list_friends(
 
         if relationship.status == "accepted" {
             if let Some(presence) = status.and_then(|status| {
-                presence::visible_presence(
+                visible_presence(
                     related_id,
                     status,
                     last_seen_by_user.get(&related_id).copied(),
@@ -111,7 +114,7 @@ pub(super) async fn list_friends(
             friends.push(user);
         } else if relationship.addressee_id == user_id {
             if let Some(presence) = status.and_then(|status| {
-                presence::visible_presence(
+                visible_presence(
                     related_id,
                     status,
                     last_seen_by_user.get(&related_id).copied(),

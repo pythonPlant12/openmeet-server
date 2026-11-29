@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::schema::{
     call_session_members, call_sessions, conversation_members, conversation_message_attachments,
     conversation_messages, conversations, direct_message_requests, group_invitations,
-    notifications, revoked_sfu_rooms, user_presence, users,
+    notifications, revoked_sfu_rooms, users,
 };
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -246,14 +246,6 @@ pub struct NewNotification<'a> {
     pub actor_id: Uuid,
     pub kind: &'a str,
     pub data: serde_json::Value,
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = user_presence)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct UserPresence {
-    pub user_id: Uuid,
-    pub last_seen_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -9,12 +9,12 @@ use super::{
     gifs::gif_routes,
     handlers::{
         MAX_AVATAR_UPLOAD_BYTES, get_self_profile, get_user_avatar, get_user_profile,
-        remove_avatar, search_users, update_presence, update_self_profile, upload_avatar,
+        remove_avatar, search_users, update_self_profile, upload_avatar,
     },
     link_previews,
     meeting_rooms::meeting_room_routes,
     meetings::meeting_session_routes,
-    notification_routes, start_call_session,
+    notification_routes, presence, start_call_session,
 };
 use crate::AppState;
 
@@ -34,7 +34,7 @@ pub(crate) fn routes() -> Router<AppState> {
                 .delete(remove_avatar)
                 .layer(DefaultBodyLimit::max(MAX_AVATAR_UPLOAD_BYTES)),
         )
-        .route("/presence", post(update_presence))
+        .nest("/presence", presence::routes())
         .nest("/events", events::routes())
         .nest("/notifications", notification_routes())
         .nest("/badges", badges::routes())

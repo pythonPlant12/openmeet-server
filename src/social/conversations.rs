@@ -51,7 +51,7 @@ use crate::{
             RespondToDirectMessageRequest, UpdateConversationMemberRoleRequest,
             UpdateGroupPolicyRequest, UpdateGroupRequest, UserStatus,
         },
-        presence,
+        presence::services::visible_group_member_presence,
         shared_media::{list_shared_media, shared_media_counts},
     },
 };
@@ -601,10 +601,9 @@ async fn list_group_members(
         .iter()
         .filter_map(|member| UserStatus::from_db_value(&member.4).map(|status| (member.0, status)))
         .collect::<Vec<_>>();
-    let presence_by_member =
-        presence::visible_group_member_presence(&mut conn, user_id, &member_statuses)
-            .await
-            .map_err(internal_error)?;
+    let presence_by_member = visible_group_member_presence(&mut conn, user_id, &member_statuses)
+        .await
+        .map_err(internal_error)?;
 
     Ok(Json(GroupMembersPage {
         members: members

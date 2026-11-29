@@ -583,6 +583,7 @@ async fn database_failures_return_the_shared_500_body() {
         post("/social/friends", r#"{"email":"ada@example.com"}"#),
         delete(format!("/social/friends/{id}")),
         post(format!("/social/friends/{id}/accept"), "{}"),
+        post("/social/presence", "{}"),
         get("/social/badges"),
         get("/social/notifications"),
         post(format!("/social/notifications/{id}/read"), "{}"),

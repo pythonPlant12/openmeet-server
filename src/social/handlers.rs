@@ -24,7 +24,7 @@ use crate::{
             ProfileRelationship, SearchUsersQuery, UpdateSelfProfileRequest, UserDiscovery,
             UserDiscoveryResponse, UserProfile, UserStatus,
         },
-        presence::{self, Relationship},
+        presence::services::{Relationship, visible_presence},
     },
 };
 
@@ -350,26 +350,6 @@ pub(super) async fn remove_avatar(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn update_presence(State(state): State<AppState>, headers: HeaderMap) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    let now = Utc::now();
-
-    diesel::insert_into(user_presence::table)
-        .values((
-            user_presence::user_id.eq(user_id),
-            user_presence::last_seen_at.eq(now),
-        ))
-        .on_conflict(user_presence::user_id)
-        .do_update()
-        .set(user_presence::last_seen_at.eq(now))
-        .execute(&mut conn)
-        .await
-        .map_err(internal_error)?;
-
-    Ok(StatusCode::NO_CONTENT)
-}
-
 pub(super) fn is_valid_room_id(room_id: &str) -> bool {
     !room_id.is_empty()
         && room_id.len() <= 128
@@ -393,7 +373,7 @@ fn profile_response(
     })?;
     let viewer = profile_presence_relationship(relationship, has_incoming_friend_request);
     let presence =
-        viewer.and_then(|viewer| presence::visible_presence(user.id, status, last_seen_at, viewer));
+        viewer.and_then(|viewer| visible_presence(user.id, status, last_seen_at, viewer));
     let is_public_view = relationship == ProfileRelationship::None;
 
     Ok(UserProfile {

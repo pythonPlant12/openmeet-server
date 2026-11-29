@@ -34,7 +34,7 @@ use crate::{
         handlers::is_valid_room_id,
         meeting_rooms::room_policies,
         models::{GroupAccessPolicy, UserStatus},
-        presence::{self, Relationship},
+        presence::services::{Relationship, can_see, visibility_for},
     },
 };
 
@@ -629,9 +629,8 @@ async fn get_room_presence(
                     Relationship::MEETING_PEER
                 };
                 let (status, avatar_url) = accounts.get(&connected_user_id)?;
-                let status = status.filter(|_| {
-                    presence::can_see(presence::visibility_for(connected_user_id), relationship)
-                });
+                let status =
+                    status.filter(|_| can_see(visibility_for(connected_user_id), relationship));
                 Some(ParticipantPresenceResponse {
                     participant_id,
                     user_id: connected_user_id,
