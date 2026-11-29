@@ -432,6 +432,8 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         post("/social/friends", "{"),
         delete("/social/friends/not-a-uuid"),
         post("/social/friends/not-a-uuid/accept", "{}"),
+        get("/social/link-previews"),
+        get("/social/link-previews/image"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -608,6 +610,22 @@ async fn friend_requests_need_an_email_or_a_user_id() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_text(response).await, "Email or user ID is required");
+}
+
+/// A link that is not a public web URL is refused before any network request.
+#[tokio::test]
+async fn link_previews_refuse_non_public_links() {
+    let router = test_router();
+    let token = access_token();
+    for route in [
+        get("/social/link-previews?url=http%3A%2F%2F127.0.0.1%2F"),
+        get("/social/link-previews/image?url=http%3A%2F%2Flocalhost%2Fadmin"),
+    ] {
+        let response = send(&router, request(&route, Some(&token))).await;
+        let what = describe(&route);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(body_text(response).await, "Unsupported link", "{what}");
+    }
 }
 
 #[tokio::test]

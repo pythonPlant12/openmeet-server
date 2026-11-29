@@ -1,5 +1,4 @@
-//! Link previews for chat messages. The server fetches the page, so users never contact third-party sites
-//! from the chat and the page's Open Graph image is served through `/image`.
+//! Fetches, caches, and parses the pages behind chat links.
 //!
 //! Fetching user-supplied URLs is a server-side request forgery risk. Only http(s) URLs on default ports
 //! are fetched, every hostname must resolve to public addresses only (checked in the resolver that the
@@ -12,21 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{
-    Json, Router,
-    extract::{Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::get,
-};
+use axum::http::header;
 use reqwest::{
     Url,
     dns::{Addrs, Name, Resolve, Resolving},
     redirect,
 };
-use serde::{Deserialize, Serialize};
 
-use crate::{AppState, auth::extractors::extract_user_id};
+use super::serializers::LinkPreview;
 
 const MAX_URL_BYTES: usize = 2_048;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(6);
@@ -39,78 +31,6 @@ const CACHE_CAPACITY: usize = 512;
 const MAX_TITLE_CHARACTERS: usize = 200;
 const MAX_DESCRIPTION_CHARACTERS: usize = 300;
 
-pub fn link_preview_routes() -> Router<AppState> {
-    Router::new()
-        .route("/", get(get_link_preview))
-        .route("/image", get(get_link_preview_image))
-}
-
-#[derive(Debug, Deserialize)]
-struct LinkPreviewQuery {
-    url: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct LinkPreview {
-    url: String,
-    title: Option<String>,
-    description: Option<String>,
-    site_name: Option<String>,
-    /// Whether `/image?url=` serves an image for this page.
-    has_image: bool,
-    #[serde(skip)]
-    image_url: Option<Url>,
-}
-
-async fn get_link_preview(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<LinkPreviewQuery>,
-) -> Result<Json<LinkPreview>, (StatusCode, String)> {
-    extract_user_id(&state.jwt, &headers)?;
-    let url = parse_public_url(&query.url)
-        .ok_or((StatusCode::BAD_REQUEST, "Unsupported link".to_string()))?;
-    preview_for(url)
-        .await
-        .map(Json)
-        .ok_or((StatusCode::NOT_FOUND, "No preview available".to_string()))
-}
-
-/// Serves the Open Graph image of a previewed page. It takes the page URL, not an image URL, so it
-/// cannot be used to fetch arbitrary files.
-async fn get_link_preview_image(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<LinkPreviewQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    extract_user_id(&state.jwt, &headers)?;
-    let not_found = || (StatusCode::NOT_FOUND, "No preview image".to_string());
-    let url = parse_public_url(&query.url)
-        .ok_or((StatusCode::BAD_REQUEST, "Unsupported link".to_string()))?;
-    let image_url = preview_for(url)
-        .await
-        .and_then(|preview| preview.image_url)
-        .ok_or_else(not_found)?;
-    let (bytes, content_type) = fetch_image(image_url).await.ok_or_else(not_found)?;
-
-    Ok((
-        [
-            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
-            (
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=3600"),
-            ),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
-}
-
 type PreviewCache = Mutex<HashMap<String, (Instant, Option<LinkPreview>)>>;
 
 fn cache() -> &'static PreviewCache {
@@ -120,7 +40,7 @@ fn cache() -> &'static PreviewCache {
 
 /// Looks the page up in the cache, or fetches it. Failures are cached too, so a broken link in a busy
 /// chat is not fetched again for every viewer.
-async fn preview_for(url: Url) -> Option<LinkPreview> {
+pub(super) async fn preview_for(url: Url) -> Option<LinkPreview> {
     let key = url.to_string();
     if let Some((fetched_at, preview)) = cache().lock().ok()?.get(&key) {
         if fetched_at.elapsed() < CACHE_TTL {
@@ -172,7 +92,7 @@ async fn fetch_preview(url: Url) -> Option<LinkPreview> {
     (preview.title.is_some() || preview.description.is_some()).then_some(preview)
 }
 
-async fn fetch_image(url: Url) -> Option<(Vec<u8>, &'static str)> {
+pub(super) async fn fetch_image(url: Url) -> Option<(Vec<u8>, &'static str)> {
     let response = http_client()
         .get(url)
         .header(header::ACCEPT, "image/*")
@@ -255,7 +175,7 @@ impl Resolve for PublicResolver {
 }
 
 /// Accepts http(s) URLs on default ports whose host is a public name or a public IP address.
-fn parse_public_url(raw: &str) -> Option<Url> {
+pub(super) fn parse_public_url(raw: &str) -> Option<Url> {
     if raw.len() > MAX_URL_BYTES {
         return None;
     }

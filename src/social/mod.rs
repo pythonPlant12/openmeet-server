@@ -8,7 +8,7 @@ pub(crate) mod friends;
 mod gifs;
 mod group_invitations;
 mod handlers;
-mod link_previews;
+pub(crate) mod link_previews;
 mod meeting_rooms;
 mod meetings;
 mod messages;
