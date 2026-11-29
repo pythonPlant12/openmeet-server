@@ -15,8 +15,9 @@ use openmeet_server::AppState;
 use openmeet_server::auth::JwtConfig;
 use openmeet_server::build_router;
 use openmeet_server::db::create_pool;
+use openmeet_server::rooms::MeetingRecorder;
 use openmeet_server::sfu::repository::{InMemoryRoomRepository, RoomRepository};
-use openmeet_server::social::{MeetingRecorder, SocialEventHub};
+use openmeet_server::social::SocialEventHub;
 use openmeet_server::storage::S3AvatarStorage;
 
 // Embed migrations at compile time

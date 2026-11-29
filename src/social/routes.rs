@@ -10,9 +10,7 @@ use super::{
         MAX_AVATAR_UPLOAD_BYTES, get_self_profile, get_user_avatar, get_user_profile,
         remove_avatar, search_users, update_self_profile, upload_avatar,
     },
-    link_previews,
-    meetings::meeting_session_routes,
-    notifications, presence, start_call_session,
+    link_previews, notifications, presence, start_call_session,
 };
 use crate::AppState;
 
@@ -41,7 +39,6 @@ pub(crate) fn routes() -> Router<AppState> {
             post(start_call_session),
         )
         .nest("/call-sessions", call_session_routes())
-        .nest("/meeting-sessions", meeting_session_routes())
         .nest("/link-previews", link_previews::routes())
         .nest("/gifs", gifs::routes())
         .nest("/conversations", conversation_routes())

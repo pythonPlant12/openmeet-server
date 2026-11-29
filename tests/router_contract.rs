@@ -23,8 +23,9 @@ use openmeet_server::{
     auth::JwtConfig,
     build_router,
     db::create_pool,
+    rooms::MeetingRecorder,
     sfu::repository::InMemoryRoomRepository,
-    social::{MeetingRecorder, SocialEventHub},
+    social::SocialEventHub,
     storage::{AvatarObject, AvatarStorage},
 };
 
@@ -441,6 +442,10 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         post("/social/meeting-rooms", "{}"),
         patch("/social/meeting-rooms/contract-room", "{"),
         post("/social/meeting-rooms/contract-room/invitations", "{}"),
+        get("/social/meeting-sessions?limit=not-a-number"),
+        get("/social/meeting-sessions/not-a-uuid"),
+        post("/social/meeting-sessions/not-a-uuid/read", "{}"),
+        post("/social/meeting-sessions/not-a-uuid/unread", "{}"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -612,6 +617,12 @@ async fn database_failures_return_the_shared_500_body() {
             "/social/meeting-rooms/contract-room/invitations",
             r#"{"userId":"00000000-0000-0000-0000-000000000001"}"#,
         ),
+        get("/social/meeting-sessions"),
+        get(format!("/social/meeting-sessions/{id}")),
+        post(format!("/social/meeting-sessions/{id}/read"), "{}"),
+        post(format!("/social/meeting-sessions/{id}/unread"), "{}"),
+        get("/social/meeting-sessions/rooms/contract-room/summary"),
+        get("/social/meeting-sessions/rooms/contract-room/presence"),
     ] {
         let response = send(&router, request(&route, Some(&token))).await;
         let what = describe(&route);
@@ -649,6 +660,22 @@ async fn link_previews_refuse_non_public_links() {
         let what = describe(&route);
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
         assert_eq!(body_text(response).await, "Unsupported link", "{what}");
+    }
+}
+
+/// Room routes check the room ID before they reach the database.
+#[tokio::test]
+async fn room_history_routes_refuse_invalid_room_ids() {
+    let router = test_router();
+    let token = access_token();
+    for route in [
+        get("/social/meeting-sessions/rooms/bad.room/summary"),
+        get("/social/meeting-sessions/rooms/bad.room/presence"),
+    ] {
+        let response = send(&router, request(&route, Some(&token))).await;
+        let what = describe(&route);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(body_text(response).await, "Invalid room ID", "{what}");
     }
 }
 

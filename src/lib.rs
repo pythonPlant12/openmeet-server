@@ -18,9 +18,10 @@ use admin::admin_routes;
 use auth::JwtConfig;
 use common::http::{cors_layer, with_request_tracing};
 use db::DbPool;
+use rooms::MeetingRecorder;
 use sfu::repository::RoomRepository;
 use signaling::handler::websocket_handler;
-use social::{MeetingRecorder, SocialEventHub};
+use social::SocialEventHub;
 use storage::AvatarStorage;
 
 #[derive(Clone)]
