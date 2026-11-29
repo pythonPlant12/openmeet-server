@@ -1,6 +1,6 @@
 mod accounts;
 mod avatars;
-mod badges;
+pub(crate) mod badges;
 mod call_sessions;
 mod conversations;
 mod events;

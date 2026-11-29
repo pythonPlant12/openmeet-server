@@ -5,8 +5,7 @@ use axum::{
 };
 
 use super::{
-    badges::badge_routes,
-    call_session_routes, conversation_routes, friends,
+    badges, call_session_routes, conversation_routes, friends,
     gifs::gif_routes,
     handlers::{
         MAX_AVATAR_UPLOAD_BYTES, get_self_profile, get_user_avatar, get_user_profile,
@@ -38,7 +37,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/presence", post(update_presence))
         .route("/events", get(social_events_handler))
         .nest("/notifications", notification_routes())
-        .nest("/badges", badge_routes())
+        .nest("/badges", badges::routes())
         .route(
             "/conversations/{id}/call-sessions",
             post(start_call_session),

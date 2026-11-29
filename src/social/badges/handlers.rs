@@ -1,52 +1,27 @@
-//! Badge counts for the workspace sidebar: conversations with unread messages or pending requests,
-//! incoming friend requests, and missed calls the user has not read yet.
-
-use axum::{Json, Router, extract::State, http::HeaderMap, routing::get};
-use diesel::{
-    prelude::*,
-    sql_types::{BigInt, Uuid as SqlUuid},
-};
-use diesel_async::RunQueryDsl;
-use serde::Serialize;
+use axum::{Json, extract::State};
+use diesel::{QueryResult, sql_types::Uuid as SqlUuid};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
+use super::serializers::BadgeCounts;
 use crate::{
-    AppState, auth::extractors::extract_user_id, common::ApiResult,
-    social::call_sessions::missed_call_sql,
+    AppState, auth::CurrentUser, common::ApiResult, social::call_sessions::missed_call_sql,
 };
 
-#[derive(Debug, Serialize, QueryableByName, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct BadgeCounts {
-    #[diesel(sql_type = BigInt)]
-    messages: i64,
-    #[diesel(sql_type = BigInt)]
-    friends: i64,
-    #[diesel(sql_type = BigInt)]
-    calls: i64,
-}
-
-pub fn badge_routes() -> Router<AppState> {
-    Router::new().route("/", get(get_badges))
-}
-
-async fn get_badges(
+// GET /social/badges
+pub(super) async fn get_badges(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: CurrentUser,
 ) -> ApiResult<Json<BadgeCounts>> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await?;
-    Ok(Json(load_badges(&mut conn, user_id).await?))
+    Ok(Json(load_badges(&mut conn, user.id()).await?))
 }
 
-async fn load_badges(
-    conn: &mut diesel_async::AsyncPgConnection,
-    user_id: Uuid,
-) -> ApiResult<BadgeCounts> {
-    Ok(diesel::sql_query(badges_sql())
+async fn load_badges(conn: &mut AsyncPgConnection, user_id: Uuid) -> QueryResult<BadgeCounts> {
+    diesel::sql_query(badges_sql())
         .bind::<SqlUuid, _>(user_id)
         .get_result(conn)
-        .await?)
+        .await
 }
 
 /// The counts mirror what the sidebar lists: conversations come from group memberships and from direct
