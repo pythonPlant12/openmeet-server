@@ -11,7 +11,6 @@ use super::{
         remove_avatar, search_users, update_self_profile, upload_avatar,
     },
     link_previews,
-    meeting_rooms::meeting_room_routes,
     meetings::meeting_session_routes,
     notifications, presence, start_call_session,
 };
@@ -43,7 +42,6 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .nest("/call-sessions", call_session_routes())
         .nest("/meeting-sessions", meeting_session_routes())
-        .nest("/meeting-rooms", meeting_room_routes())
         .nest("/link-previews", link_previews::routes())
         .nest("/gifs", gifs::routes())
         .nest("/conversations", conversation_routes())

@@ -3,7 +3,6 @@
 
 mod accounts;
 mod overview;
-mod rooms;
 
 use axum::{
     Json, Router,
@@ -19,6 +18,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::{self, AdminUser},
+    rooms,
     schema::users,
 };
 
@@ -28,13 +28,13 @@ pub fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/me", get(me))
         .route("/overview", get(overview::get_overview))
-        .route("/rooms", get(rooms::list_live_rooms))
         .route("/users", get(accounts::list_users))
         .route(
             "/users/{id}",
             patch(accounts::update_user).delete(accounts::delete_user),
         )
         .merge(auth::permissions::admin_routes())
+        .merge(rooms::meetings::admin_routes())
 }
 
 fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {

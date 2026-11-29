@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth::services::{TokenRejection, authenticate};
+use crate::rooms::meetings::services::{MeetingRoomAdmission, admit_to_meeting_room};
 use crate::sfu::{
     participant::{Participant, ParticipantConnection},
     peer_connection::{PeerConnectionConfig, SfuPeerConnection},
@@ -25,10 +26,7 @@ use crate::sfu::{
     room::Room,
 };
 use crate::signaling::message::{ChatMessagePayload, SignalingMessage};
-use crate::social::{
-    MeetingRecorder, MeetingRoomAdmission, SfuRoomAuthorization, admit_to_meeting_room,
-    authorize_sfu_room,
-};
+use crate::social::{MeetingRecorder, SfuRoomAuthorization, authorize_sfu_room};
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_remote::TrackRemote;

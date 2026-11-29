@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::models::DELETED_USER_ID,
+    rooms::meetings,
     schema::{
         call_session_members, call_sessions, conversation_members,
         conversation_message_attachments, conversation_messages, conversations, revoked_sfu_rooms,
@@ -107,6 +108,7 @@ async fn delete_account_rows(
         .collect();
     presence::services::delete_user_data(conn, user_id).await?;
     notifications::services::delete_user_data(conn, user_id).await?;
+    meetings::services::delete_user_data(conn, user_id).await?;
 
     let mut doomed: Vec<Uuid> = conversations::table
         .filter(conversations::kind.eq("direct"))

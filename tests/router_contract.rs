@@ -437,6 +437,10 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         post("/social/notifications/not-a-uuid/read", "{}"),
         get("/social/gifs"),
         get("/social/gifs?q=cat&limit=not-a-number"),
+        post("/social/meeting-rooms", "{"),
+        post("/social/meeting-rooms", "{}"),
+        patch("/social/meeting-rooms/contract-room", "{"),
+        post("/social/meeting-rooms/contract-room/invitations", "{}"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -592,6 +596,22 @@ async fn database_failures_return_the_shared_500_body() {
         post(format!("/social/notifications/{id}/read"), "{}"),
         get(format!("/social/conversations/{id}/shared?kind=media")),
         get(format!("/social/conversations/{id}/shared/counts")),
+        get("/admin/rooms"),
+        post("/social/meeting-rooms", r#"{"accessPolicy":"open"}"#),
+        get("/social/meeting-rooms/contract-room"),
+        patch(
+            "/social/meeting-rooms/contract-room",
+            r#"{"accessPolicy":"open"}"#,
+        ),
+        post(
+            "/social/meeting-rooms/contract-room/password",
+            r#"{"password":"secret"}"#,
+        ),
+        get("/social/meeting-rooms/contract-room/candidates"),
+        post(
+            "/social/meeting-rooms/contract-room/invitations",
+            r#"{"userId":"00000000-0000-0000-0000-000000000001"}"#,
+        ),
     ] {
         let response = send(&router, request(&route, Some(&token))).await;
         let what = describe(&route);

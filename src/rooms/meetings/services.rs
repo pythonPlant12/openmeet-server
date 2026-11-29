@@ -1,0 +1,354 @@
+//! Meeting admission, which signaling and the meeting-room handlers share, and the meeting-room queries
+//! and writes other features call.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use diesel::{
+    deserialize::QueryableByName,
+    prelude::*,
+    sql_query,
+    sql_types::{Bool, Uuid as SqlUuid},
+};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use uuid::Uuid;
+
+use super::models::MeetingRoom;
+use crate::{
+    db::DbPool,
+    schema::{meeting_room_invitations, meeting_rooms},
+    social::{GroupAccessPolicy, verify_group_password},
+};
+
+/// Wrong passwords allowed per room within the window, so a room password cannot be guessed quickly.
+const PASSWORD_ATTEMPT_LIMIT: usize = 10;
+const PASSWORD_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The result of checking whether someone may enter a meeting room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeetingRoomAdmission {
+    Allowed,
+    PasswordRequired,
+    WrongPassword,
+    Denied(&'static str),
+}
+
+impl MeetingRoomAdmission {
+    /// The message clients show; it is also how they tell the cases apart.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Allowed => "",
+            Self::PasswordRequired => "Meeting password required",
+            Self::WrongPassword => "Incorrect meeting password",
+            Self::Denied(reason) => reason,
+        }
+    }
+}
+
+/// Whether a room ID is safe to use as an SFU room and a meeting-room key.
+pub(crate) fn is_valid_room_id(room_id: &str) -> bool {
+    !room_id.is_empty()
+        && room_id.len() <= 128
+        && room_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+/// Admission check for signaling joins. Rooms without an owner are open.
+pub(crate) async fn admit_to_meeting_room(
+    pool: &DbPool,
+    room_id: &str,
+    user_id: Option<Uuid>,
+    password: Option<&str>,
+) -> anyhow::Result<MeetingRoomAdmission> {
+    let mut conn = pool.get().await?;
+    let Some(room) = find_room(&mut conn, room_id).await? else {
+        return Ok(MeetingRoomAdmission::Allowed);
+    };
+    let admission = admission_for(&mut conn, &room, user_id).await?;
+    if admission != MeetingRoomAdmission::PasswordRequired {
+        return Ok(admission);
+    }
+    let Some(password) = password.filter(|password| !password.is_empty()) else {
+        return Ok(admission);
+    };
+    Ok(check_password(&room, password).await)
+}
+
+/// Access policies of the given rooms, for history lists.
+pub(crate) async fn room_policies(
+    conn: &mut AsyncPgConnection,
+    room_ids: &[String],
+) -> QueryResult<HashMap<String, GroupAccessPolicy>> {
+    Ok(meeting_rooms::table
+        .filter(meeting_rooms::room_id.eq_any(room_ids))
+        .select((meeting_rooms::room_id, meeting_rooms::access_policy))
+        .load::<(String, String)>(conn)
+        .await?
+        .into_iter()
+        .filter_map(|(room_id, policy)| {
+            GroupAccessPolicy::from_db_value(&policy).map(|policy| (room_id, policy))
+        })
+        .collect())
+}
+
+/// Deletes the user's meeting rooms, with their invitations, and every invitation the user sent or
+/// received, for account deletion. The links of deleted rooms stay usable as open rooms, as rooms
+/// without an owner always were. The caller has authorized the deletion and runs this inside its
+/// transaction.
+pub(crate) async fn delete_user_data(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+) -> QueryResult<()> {
+    diesel::delete(
+        meeting_room_invitations::table.filter(
+            meeting_room_invitations::user_id
+                .eq(user_id)
+                .or(meeting_room_invitations::invited_by.eq(user_id)),
+        ),
+    )
+    .execute(conn)
+    .await?;
+    diesel::delete(meeting_rooms::table.filter(meeting_rooms::owner_id.eq(user_id)))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn find_room(
+    conn: &mut AsyncPgConnection,
+    room_id: &str,
+) -> QueryResult<Option<MeetingRoom>> {
+    meeting_rooms::table
+        .find(room_id)
+        .select(MeetingRoom::as_select())
+        .first(conn)
+        .await
+        .optional()
+}
+
+pub(super) async fn admission_for(
+    conn: &mut AsyncPgConnection,
+    room: &MeetingRoom,
+    user_id: Option<Uuid>,
+) -> QueryResult<MeetingRoomAdmission> {
+    let policy = room.policy();
+    let (is_invited, is_eligible) = match user_id {
+        Some(user_id) => (
+            is_invited(conn, &room.room_id, user_id).await?,
+            is_eligible(conn, policy, room.owner_id, user_id).await?,
+        ),
+        None => (false, false),
+    };
+    Ok(admission_without_password(
+        policy,
+        user_id == Some(room.owner_id),
+        is_invited,
+        is_eligible,
+        user_id.is_some(),
+    ))
+}
+
+/// Whether the policy's friendship rule admits the user. Open and password rooms admit everyone here;
+/// the password is checked separately.
+pub(super) async fn is_eligible(
+    conn: &mut AsyncPgConnection,
+    policy: GroupAccessPolicy,
+    owner_id: Uuid,
+    user_id: Uuid,
+) -> QueryResult<bool> {
+    #[derive(QueryableByName)]
+    struct Eligibility {
+        #[diesel(sql_type = Bool)]
+        eligible: bool,
+    }
+    let query = match policy {
+        GroupAccessPolicy::Open | GroupAccessPolicy::Password => return Ok(true),
+        GroupAccessPolicy::FriendsOnly => {
+            "SELECT EXISTS (
+                SELECT 1 FROM friendships
+                WHERE status = 'accepted'
+                  AND ((requester_id = $1 AND addressee_id = $2) OR (requester_id = $2 AND addressee_id = $1))
+            ) AS eligible"
+        }
+        GroupAccessPolicy::FriendsOfFriends => {
+            "WITH owner_friends AS (
+                SELECT CASE WHEN requester_id = $1 THEN addressee_id ELSE requester_id END AS id
+                FROM friendships
+                WHERE status = 'accepted' AND (requester_id = $1 OR addressee_id = $1)
+            )
+            SELECT $2 IN (SELECT id FROM owner_friends) OR EXISTS (
+                SELECT 1 FROM friendships AS link
+                WHERE link.status = 'accepted'
+                  AND ((link.requester_id = $2 AND link.addressee_id IN (SELECT id FROM owner_friends))
+                    OR (link.addressee_id = $2 AND link.requester_id IN (SELECT id FROM owner_friends)))
+            ) AS eligible"
+        }
+    };
+    Ok(sql_query(query)
+        .bind::<SqlUuid, _>(owner_id)
+        .bind::<SqlUuid, _>(user_id)
+        .get_result::<Eligibility>(conn)
+        .await?
+        .eligible)
+}
+
+/// Decides admission without the password: `PasswordRequired` means only a correct password is missing.
+fn admission_without_password(
+    policy: GroupAccessPolicy,
+    is_owner: bool,
+    is_invited: bool,
+    is_eligible: bool,
+    is_signed_in: bool,
+) -> MeetingRoomAdmission {
+    if is_owner || is_invited {
+        return MeetingRoomAdmission::Allowed;
+    }
+    match policy {
+        GroupAccessPolicy::Open => MeetingRoomAdmission::Allowed,
+        GroupAccessPolicy::Password => MeetingRoomAdmission::PasswordRequired,
+        GroupAccessPolicy::FriendsOnly | GroupAccessPolicy::FriendsOfFriends if !is_signed_in => {
+            MeetingRoomAdmission::Denied("Sign in to join this meeting")
+        }
+        GroupAccessPolicy::FriendsOnly if !is_eligible => {
+            MeetingRoomAdmission::Denied("This meeting is limited to the host's friends")
+        }
+        GroupAccessPolicy::FriendsOfFriends if !is_eligible => MeetingRoomAdmission::Denied(
+            "This meeting is limited to the host's friends and their friends",
+        ),
+        _ => MeetingRoomAdmission::Allowed,
+    }
+}
+
+async fn check_password(room: &MeetingRoom, password: &str) -> MeetingRoomAdmission {
+    if !failed_password_attempts(&room.room_id, false) {
+        return MeetingRoomAdmission::Denied("Too many password attempts. Try again in a minute.");
+    }
+    let matches = verify_group_password(room.password_hash.clone(), Some(password.to_string()))
+        .await
+        .unwrap_or(false);
+    if matches {
+        MeetingRoomAdmission::Allowed
+    } else {
+        failed_password_attempts(&room.room_id, true);
+        MeetingRoomAdmission::WrongPassword
+    }
+}
+
+/// Wrong passwords per room in a sliding window. Returns whether another attempt is allowed, after
+/// recording a failure when `record_failure` is set. Correct passwords are never counted, so many people
+/// joining at once are not locked out.
+fn failed_password_attempts(room_id: &str, record_failure: bool) -> bool {
+    static FAILURES: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
+    let Ok(mut failures) = FAILURES.get_or_init(Default::default).lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    failures.retain(|_, times| {
+        while times
+            .front()
+            .is_some_and(|time| now.duration_since(*time) >= PASSWORD_ATTEMPT_WINDOW)
+        {
+            times.pop_front();
+        }
+        !times.is_empty()
+    });
+    let times = failures.entry(room_id.to_string()).or_default();
+    if record_failure {
+        times.push_back(now);
+    }
+    times.len() < PASSWORD_ATTEMPT_LIMIT
+}
+
+async fn is_invited(
+    conn: &mut AsyncPgConnection,
+    room_id: &str,
+    user_id: Uuid,
+) -> QueryResult<bool> {
+    Ok(meeting_room_invitations::table
+        .find((room_id, user_id))
+        .select(meeting_room_invitations::user_id)
+        .first::<Uuid>(conn)
+        .await
+        .optional()?
+        .is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MeetingRoomAdmission, admission_without_password, failed_password_attempts,
+        is_valid_room_id,
+    };
+    use crate::social::GroupAccessPolicy;
+
+    #[test]
+    fn validates_room_ids() {
+        assert!(is_valid_room_id("abc-123_room"));
+        assert!(!is_valid_room_id(""));
+        assert!(!is_valid_room_id("room with spaces"));
+        assert!(!is_valid_room_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn owners_and_invited_people_always_get_in() {
+        for policy in [
+            GroupAccessPolicy::Password,
+            GroupAccessPolicy::FriendsOnly,
+            GroupAccessPolicy::FriendsOfFriends,
+        ] {
+            assert_eq!(
+                admission_without_password(policy, true, false, false, true),
+                MeetingRoomAdmission::Allowed
+            );
+            assert_eq!(
+                admission_without_password(policy, false, true, false, true),
+                MeetingRoomAdmission::Allowed
+            );
+        }
+    }
+
+    #[test]
+    fn policies_admit_the_right_people() {
+        use GroupAccessPolicy::*;
+        assert_eq!(
+            admission_without_password(Open, false, false, false, false),
+            MeetingRoomAdmission::Allowed
+        );
+        assert_eq!(
+            admission_without_password(Password, false, false, true, false),
+            MeetingRoomAdmission::PasswordRequired
+        );
+        assert!(matches!(
+            admission_without_password(FriendsOnly, false, false, false, false),
+            MeetingRoomAdmission::Denied("Sign in to join this meeting")
+        ));
+        assert!(matches!(
+            admission_without_password(FriendsOnly, false, false, false, true),
+            MeetingRoomAdmission::Denied(_)
+        ));
+        assert_eq!(
+            admission_without_password(FriendsOfFriends, false, false, true, true),
+            MeetingRoomAdmission::Allowed
+        );
+    }
+
+    #[test]
+    fn limits_wrong_password_attempts_per_room() {
+        let room = uuid::Uuid::new_v4().to_string();
+        for _ in 0..20 {
+            assert!(failed_password_attempts(&room, false));
+        }
+        for attempt in 1..=10 {
+            assert_eq!(failed_password_attempts(&room, true), attempt < 10);
+        }
+        assert!(!failed_password_attempts(&room, false));
+        assert!(failed_password_attempts(
+            &uuid::Uuid::new_v4().to_string(),
+            false
+        ));
+    }
+}

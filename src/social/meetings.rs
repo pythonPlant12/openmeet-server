@@ -23,6 +23,7 @@ use crate::{
     AppState,
     auth::extractors::extract_user_id,
     db::DbPool,
+    rooms::meetings::services::{is_valid_room_id, room_policies},
     schema::{
         call_read_states, call_session_members, call_sessions, meeting_participants,
         meeting_sessions, users,
@@ -31,8 +32,6 @@ use crate::{
         avatars::user_avatar_url,
         call_sessions::missed_call_sql,
         events::services::{SocialEventHub, SocialResource},
-        handlers::is_valid_room_id,
-        meeting_rooms::room_policies,
         models::{GroupAccessPolicy, UserStatus},
         presence::services::{Relationship, can_see, visibility_for},
     },

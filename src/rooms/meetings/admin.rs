@@ -1,68 +1,34 @@
-//! Live rooms as recorded by `MeetingRecorder`: one open meeting session per SFU room, with the
-//! connections that have not left yet. The recorder applies events asynchronously, so a join or leave can
-//! appear here a moment after it happens in the SFU.
+//! The admin live-rooms API. Live rooms are as recorded by the meeting history recorder: one open
+//! meeting session per SFU room, with the connections that have not left yet. The recorder applies events
+//! asynchronously, so a join or leave can appear here a moment after it happens in the SFU. Needs only
+//! `admin.access`.
 
 use std::collections::{HashMap, HashSet};
 
-use axum::{Json, extract::State};
+use axum::{Json, Router, extract::State, routing::get};
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
-use serde::Serialize;
 use uuid::Uuid;
 
-use super::{ApiResult, internal_error};
+use super::serializers::{LiveParticipant, LiveRoom, RoomKind, UserSummary};
 use crate::{
-    AppState, auth,
+    AppState,
+    auth::AdminUser,
+    common::ApiResult,
     schema::{call_sessions, meeting_participants, meeting_rooms, meeting_sessions, users},
 };
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct LiveRoom {
-    room_id: String,
-    session_id: Uuid,
-    started_at: DateTime<Utc>,
-    kind: RoomKind,
-    access_policy: Option<String>,
-    owner: Option<UserSummary>,
-    participants: Vec<LiveParticipant>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum RoomKind {
-    /// A room created from the meeting-room API, with an owner and access policy.
-    Meeting,
-    /// A conversation call.
-    Call,
-    /// A room joined by link without a stored meeting room.
-    Instant,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UserSummary {
-    id: Uuid,
-    name: String,
-    nickname: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LiveParticipant {
-    participant_id: String,
-    display_name: String,
-    user: Option<UserSummary>,
-    joined_at: DateTime<Utc>,
+pub(crate) fn admin_routes() -> Router<AppState> {
+    Router::new().route("/rooms", get(list_live_rooms))
 }
 
 // GET /admin/rooms
-pub(super) async fn list_live_rooms(
+async fn list_live_rooms(
     State(state): State<AppState>,
-    _admin: auth::AdminUser,
-) -> ApiResult<Vec<LiveRoom>> {
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    _admin: AdminUser,
+) -> ApiResult<Json<Vec<LiveRoom>>> {
+    let mut conn = state.pool.get().await?;
 
     let sessions: Vec<(Uuid, String, DateTime<Utc>)> = meeting_sessions::table
         .filter(meeting_sessions::ended_at.is_null())
@@ -73,8 +39,7 @@ pub(super) async fn list_live_rooms(
         ))
         .order(meeting_sessions::started_at.desc())
         .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     let session_ids: Vec<Uuid> = sessions.iter().map(|(id, _, _)| *id).collect();
     let room_ids: Vec<&String> = sessions.iter().map(|(_, room_id, _)| room_id).collect();
 
@@ -97,8 +62,7 @@ pub(super) async fn list_live_rooms(
         ))
         .order(meeting_participants::joined_at.asc())
         .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     let mut participants: HashMap<Uuid, Vec<LiveParticipant>> = HashMap::new();
     for (session_id, participant_id, display_name, joined_at, user) in participant_rows {
         participants
@@ -121,8 +85,7 @@ pub(super) async fn list_live_rooms(
             (users::id, users::name, users::nickname),
         ))
         .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     let meetings: HashMap<String, (String, UserSummary)> = meeting_rows
         .into_iter()
         .map(|(room_id, policy, owner)| (room_id, (policy, user_summary(owner))))
@@ -132,8 +95,7 @@ pub(super) async fn list_live_rooms(
         .filter(call_sessions::sfu_room_id.eq_any(&room_ids))
         .select(call_sessions::sfu_room_id)
         .load::<String>(&mut conn)
-        .await
-        .map_err(internal_error)?
+        .await?
         .into_iter()
         .collect();
 

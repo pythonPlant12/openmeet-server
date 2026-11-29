@@ -9,7 +9,6 @@ pub(crate) mod gifs;
 mod group_invitations;
 mod handlers;
 pub(crate) mod link_previews;
-mod meeting_rooms;
 mod meetings;
 mod messages;
 mod models;
@@ -24,7 +23,12 @@ pub use call_sessions::{
 };
 pub use conversations::conversation_routes;
 pub use events::services::SocialEventHub;
-pub use meeting_rooms::{MeetingRoomAdmission, admit_to_meeting_room};
 pub use meetings::MeetingRecorder;
 pub(crate) use messages::{excerpt as message_excerpt, validate_reaction};
 pub(crate) use routes::routes;
+
+// Used by rooms/meetings until users, groups, and avatars move to the feature layout.
+pub(crate) use avatars::user_avatar_url;
+pub(crate) use conversations::{hash_group_password, verify_group_password};
+pub(crate) use handlers::{user_search_pattern, validated_user_search_query};
+pub(crate) use models::GroupAccessPolicy;

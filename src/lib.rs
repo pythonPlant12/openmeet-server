@@ -2,6 +2,7 @@ pub mod admin;
 pub mod auth;
 pub mod common;
 pub mod db;
+pub mod rooms;
 pub mod schema;
 pub mod sfu;
 pub mod signaling;
@@ -47,7 +48,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/metrics", get(metrics_handler))
         .nest("/admin", admin_routes())
         .nest("/auth", auth::routes())
-        .nest("/social", social::routes())
+        // Room URLs kept the `/social` prefix they had before rooms became their own context.
+        .nest("/social", social::routes().merge(rooms::routes()))
         .layer(cors_layer());
 
     with_request_tracing(router).with_state(state)

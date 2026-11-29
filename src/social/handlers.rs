@@ -350,14 +350,6 @@ pub(super) async fn remove_avatar(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) fn is_valid_room_id(room_id: &str) -> bool {
-    !room_id.is_empty()
-        && room_id.len() <= 128
-        && room_id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-}
-
 fn profile_response(
     user: User,
     last_seen_at: Option<DateTime<Utc>>,
@@ -570,13 +562,13 @@ fn user_not_found(error: diesel::result::Error) -> (StatusCode, String) {
     }
 }
 
-pub(super) fn validated_user_search_query(query: &str) -> Option<&str> {
+pub(crate) fn validated_user_search_query(query: &str) -> Option<&str> {
     let query = query.trim();
     (2..=80).contains(&query.chars().count()).then_some(query)
 }
 
 /// Builds an `ILIKE` pattern that matches the query literally.
-pub(super) fn user_search_pattern(query: &str) -> String {
+pub(crate) fn user_search_pattern(query: &str) -> String {
     format!(
         "%{}%",
         query
@@ -597,7 +589,7 @@ fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_AVATAR_BYTES, avatar_extension, has_image_signature, is_valid_room_id, normalize_name,
+        MAX_AVATAR_BYTES, avatar_extension, has_image_signature, normalize_name,
         normalize_nickname, normalize_status_message, profile_response, valid_avatar_size,
         validated_user_search_query,
     };
@@ -608,14 +600,6 @@ mod tests {
         auth::models::User,
         social::models::{ProfileRelationship, UserStatus},
     };
-
-    #[test]
-    fn validates_room_ids() {
-        assert!(is_valid_room_id("abc-123_room"));
-        assert!(!is_valid_room_id(""));
-        assert!(!is_valid_room_id("room with spaces"));
-        assert!(!is_valid_room_id(&"a".repeat(129)));
-    }
 
     #[test]
     fn validates_user_search_queries() {
