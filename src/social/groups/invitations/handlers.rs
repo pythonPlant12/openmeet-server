@@ -1,20 +1,24 @@
-//! Invitations into password-protected groups. Admins invite a person, and the invitee joins by
-//! accepting the invitation with the group password, so the password stays the admission gate.
-
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
 };
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::{AsyncConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::json;
 use uuid::Uuid;
 
+use super::{
+    models::{GroupInvitation, NewGroupInvitation},
+    serializers::{
+        AcceptGroupInvitationRequest, CreateGroupInvitationRequest, GroupInvitationResponse,
+    },
+};
 use crate::{
     AppState,
-    auth::extractors::extract_user_id,
+    auth::CurrentUser,
+    common::{ApiError, ApiResult},
     schema::{conversations, group_invitations, users},
     social::{
         conversations::{
@@ -23,61 +27,52 @@ use crate::{
         },
         events::services::SocialResource,
         groups::{
-            ConversationError, authorize_group_admission, group_member_role, group_policy,
-            internal_error, load_group_for_update, publish_group_update,
-            require_group_admin_for_update,
-        },
-        models::{
-            AcceptGroupInvitationRequest, CreateGroupInvitationRequest, GroupAccessPolicy,
-            GroupInvitation, GroupInvitationResponse, NewGroupInvitation,
+            access::{
+                authorize_group_admission, group_member_role, group_policy, load_group_for_update,
+                publish_group_update, require_group_admin_for_update,
+            },
+            models::GroupAccessPolicy,
         },
         notifications::services::create_notification,
         users::services::ensure_user_exists,
     },
 };
 
-type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
-type EmptyResult = Result<StatusCode, (StatusCode, String)>;
-
 const PENDING: &str = "pending";
 
+// POST /social/conversations/groups/{id}/invitations
 pub(super) async fn create_group_invitation(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: CurrentUser,
     Path(group_id): Path<Uuid>,
     Json(request): Json<CreateGroupInvitationRequest>,
-) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
+) -> ApiResult<StatusCode> {
+    let user_id = user.id();
     let invitee_id = request.user_id;
     if invitee_id == user_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "You cannot invite yourself".to_string(),
-        ));
+        return Err(ApiError::bad_request("You cannot invite yourself"));
     }
 
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
     let notified = conn
-        .transaction(async move |conn| {
+        .transaction(async move |conn| -> ApiResult<bool> {
             // Locking the group row serializes invitations, so the pending check below is safe.
             let (group, _) = require_group_admin_for_update(conn, group_id, user_id).await?;
             if group_policy(&group)? != GroupAccessPolicy::Password {
-                return Err((
+                return Err(ApiError::new(
                     StatusCode::CONFLICT,
-                    "Only password-protected groups use invitations".to_string(),
-                )
-                    .into());
+                    "Only password-protected groups use invitations",
+                ));
             }
             ensure_user_exists(conn, invitee_id).await?;
             if group_member_role(conn, group_id, invitee_id)
                 .await?
                 .is_some()
             {
-                return Err((
+                return Err(ApiError::new(
                     StatusCode::CONFLICT,
-                    "That person is already a member".to_string(),
-                )
-                    .into());
+                    "That person is already a member",
+                ));
             }
             if pending_invitation_exists(conn, group_id, invitee_id).await? {
                 return Ok(false);
@@ -104,10 +99,9 @@ pub(super) async fn create_group_invitation(
                 }),
             )
             .await?;
-            Ok::<_, ConversationError>(true)
+            Ok(true)
         })
-        .await
-        .map_err(ConversationError::into_api_error)?;
+        .await?;
 
     if notified {
         state
@@ -117,16 +111,16 @@ pub(super) async fn create_group_invitation(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// GET /social/conversations/groups/invitations
 pub(super) async fn list_group_invitations(
     State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Vec<GroupInvitationResponse>> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    user: CurrentUser,
+) -> ApiResult<Json<Vec<GroupInvitationResponse>>> {
+    let mut conn = state.pool.get().await?;
     let invitations: Vec<(GroupInvitation, Conversation, String)> = group_invitations::table
         .inner_join(conversations::table)
         .inner_join(users::table.on(users::id.eq(group_invitations::inviter_id)))
-        .filter(group_invitations::invitee_id.eq(user_id))
+        .filter(group_invitations::invitee_id.eq(user.id()))
         .filter(group_invitations::status.eq(PENDING))
         .order(group_invitations::created_at.desc())
         .limit(100)
@@ -136,8 +130,7 @@ pub(super) async fn list_group_invitations(
             users::name,
         ))
         .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
 
     invitations
         .into_iter()
@@ -149,27 +142,28 @@ pub(super) async fn list_group_invitations(
                 access_policy: group_policy(&group)?,
                 group_title: group
                     .title
-                    .ok_or_else(|| internal_error("group is missing a title"))?,
+                    .ok_or_else(|| ApiError::internal("group is missing a title"))?,
                 group_avatar_url,
                 inviter_id: invitation.inviter_id,
                 inviter_name,
                 created_at: invitation.created_at,
             })
         })
-        .collect::<Result<Vec<_>, _>>()
+        .collect::<ApiResult<Vec<_>>>()
         .map(Json)
 }
 
+// POST /social/conversations/groups/invitations/{id}/accept
 pub(super) async fn accept_group_invitation(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: CurrentUser,
     Path(invitation_id): Path<Uuid>,
     Json(request): Json<AcceptGroupInvitationRequest>,
-) -> ApiResult<ConversationResponse> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    let (group, role): (Conversation, String) = conn
-        .transaction(async move |conn| {
+) -> ApiResult<Json<ConversationResponse>> {
+    let user_id = user.id();
+    let mut conn = state.pool.get().await?;
+    let (group, role) = conn
+        .transaction(async move |conn| -> ApiResult<(Conversation, String)> {
             let invitation =
                 load_pending_invitation_for_update(conn, invitation_id, user_id).await?;
             let group = load_group_for_update(conn, invitation.conversation_id).await?;
@@ -183,27 +177,26 @@ pub(super) async fn accept_group_invitation(
                 }
             };
             resolve_invitation(conn, invitation.id, "accepted").await?;
-            Ok::<_, ConversationError>((group, role))
+            Ok((group, role))
         })
-        .await
-        .map_err(ConversationError::into_api_error)?;
+        .await?;
 
     publish_group_update(&state, &mut conn, group.id, &[]).await;
 
     Ok(Json(conversation_response(&group, user_id, Some(role))?))
 }
 
+// POST /social/conversations/groups/invitations/{id}/decline
 pub(super) async fn decline_group_invitation(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: CurrentUser,
     Path(invitation_id): Path<Uuid>,
-) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+) -> ApiResult<StatusCode> {
+    let mut conn = state.pool.get().await?;
     let updated = diesel::update(
         group_invitations::table
             .filter(group_invitations::id.eq(invitation_id))
-            .filter(group_invitations::invitee_id.eq(user_id))
+            .filter(group_invitations::invitee_id.eq(user.id()))
             .filter(group_invitations::status.eq(PENDING)),
     )
     .set((
@@ -211,8 +204,7 @@ pub(super) async fn decline_group_invitation(
         group_invitations::responded_at.eq(Utc::now()),
     ))
     .execute(&mut conn)
-    .await
-    .map_err(internal_error)?;
+    .await?;
 
     if updated == 0 {
         return Err(invitation_not_found());
@@ -221,10 +213,10 @@ pub(super) async fn decline_group_invitation(
 }
 
 async fn pending_invitation_exists(
-    conn: &mut diesel_async::AsyncPgConnection,
+    conn: &mut AsyncPgConnection,
     group_id: Uuid,
     invitee_id: Uuid,
-) -> Result<bool, diesel::result::Error> {
+) -> QueryResult<bool> {
     diesel::select(diesel::dsl::exists(
         group_invitations::table
             .filter(group_invitations::conversation_id.eq(group_id))
@@ -236,10 +228,10 @@ async fn pending_invitation_exists(
 }
 
 async fn load_pending_invitation_for_update(
-    conn: &mut diesel_async::AsyncPgConnection,
+    conn: &mut AsyncPgConnection,
     invitation_id: Uuid,
     invitee_id: Uuid,
-) -> Result<GroupInvitation, (StatusCode, String)> {
+) -> ApiResult<GroupInvitation> {
     group_invitations::table
         .filter(group_invitations::id.eq(invitation_id))
         .filter(group_invitations::invitee_id.eq(invitee_id))
@@ -248,16 +240,15 @@ async fn load_pending_invitation_for_update(
         .for_update()
         .first(conn)
         .await
-        .optional()
-        .map_err(internal_error)?
+        .optional()?
         .ok_or_else(invitation_not_found)
 }
 
 async fn resolve_invitation(
-    conn: &mut diesel_async::AsyncPgConnection,
+    conn: &mut AsyncPgConnection,
     invitation_id: Uuid,
     status: &str,
-) -> Result<(), diesel::result::Error> {
+) -> QueryResult<()> {
     diesel::update(group_invitations::table.find(invitation_id))
         .set((
             group_invitations::status.eq(status),
@@ -268,6 +259,6 @@ async fn resolve_invitation(
         .map(|_| ())
 }
 
-fn invitation_not_found() -> (StatusCode, String) {
-    (StatusCode::NOT_FOUND, "Invitation not found".to_string())
+fn invitation_not_found() -> ApiError {
+    ApiError::not_found("Invitation not found")
 }

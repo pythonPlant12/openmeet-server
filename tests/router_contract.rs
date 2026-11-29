@@ -472,6 +472,36 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
             "/social/conversations/not-a-uuid/messages/not-a-number/reactions",
             "{",
         ),
+        post("/social/conversations/groups", "{"),
+        post("/social/conversations/groups/code/info", "{"),
+        post("/social/conversations/groups/code/join", "{}"),
+        get("/social/conversations/groups/search"),
+        get("/social/conversations/groups/not-a-uuid/info"),
+        post("/social/conversations/groups/not-a-uuid/unlock", "{"),
+        post("/social/conversations/groups/not-a-uuid/join", "{"),
+        post("/social/conversations/groups/not-a-uuid/leave", "{}"),
+        post("/social/conversations/groups/not-a-uuid/policy", "{}"),
+        get("/social/conversations/groups/not-a-uuid/avatar?size=huge"),
+        delete("/social/conversations/groups/not-a-uuid/avatar"),
+        get("/social/conversations/groups/not-a-uuid/members?offset=many"),
+        post("/social/conversations/groups/not-a-uuid/members", "{}"),
+        get("/social/conversations/groups/not-a-uuid/candidates"),
+        post("/social/conversations/groups/not-a-uuid/invitations", "{"),
+        post(
+            "/social/conversations/groups/invitations/not-a-uuid/accept",
+            "{",
+        ),
+        post(
+            "/social/conversations/groups/invitations/not-a-uuid/decline",
+            "{}",
+        ),
+        delete("/social/conversations/groups/not-a-uuid/members/not-a-uuid"),
+        post(
+            "/social/conversations/groups/not-a-uuid/members/not-a-uuid/role",
+            "{}",
+        ),
+        delete("/social/conversations/groups/not-a-uuid"),
+        patch("/social/conversations/groups/not-a-uuid", "{"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -656,6 +686,62 @@ async fn database_failures_return_the_shared_500_body() {
         post(
             format!("/social/conversations/{id}/messages/1/reactions"),
             r#"{"emoji":"👍"}"#,
+        ),
+        get("/social/conversations/groups"),
+        post(
+            "/social/conversations/groups",
+            r#"{"title":"Harbor","accessPolicy":"open"}"#,
+        ),
+        post(
+            "/social/conversations/groups/code/info",
+            r#"{"groupCode":"calm-harbor"}"#,
+        ),
+        post(
+            "/social/conversations/groups/code/join",
+            r#"{"groupCode":"calm-harbor"}"#,
+        ),
+        get("/social/conversations/groups/search?query=contract"),
+        get(format!("/social/conversations/groups/{id}/info")),
+        post(format!("/social/conversations/groups/{id}/unlock"), "{}"),
+        post(format!("/social/conversations/groups/{id}/join"), "{}"),
+        post(format!("/social/conversations/groups/{id}/leave"), "{}"),
+        post(
+            format!("/social/conversations/groups/{id}/policy"),
+            r#"{"accessPolicy":"open"}"#,
+        ),
+        get(format!("/social/conversations/groups/{id}/avatar")),
+        multipart(format!("/social/conversations/groups/{id}/avatar")),
+        delete(format!("/social/conversations/groups/{id}/avatar")),
+        get(format!("/social/conversations/groups/{id}/members")),
+        post(
+            format!("/social/conversations/groups/{id}/members"),
+            r#"{"userId":"00000000-0000-0000-0000-000000000001"}"#,
+        ),
+        get(format!(
+            "/social/conversations/groups/{id}/candidates?query=ada"
+        )),
+        post(
+            format!("/social/conversations/groups/{id}/invitations"),
+            r#"{"userId":"00000000-0000-0000-0000-000000000001"}"#,
+        ),
+        get("/social/conversations/groups/invitations"),
+        post(
+            format!("/social/conversations/groups/invitations/{id}/accept"),
+            "{}",
+        ),
+        post(
+            format!("/social/conversations/groups/invitations/{id}/decline"),
+            "{}",
+        ),
+        delete(format!("/social/conversations/groups/{id}/members/{id}")),
+        post(
+            format!("/social/conversations/groups/{id}/members/{id}/role"),
+            r#"{"role":"admin"}"#,
+        ),
+        delete(format!("/social/conversations/groups/{id}")),
+        patch(
+            format!("/social/conversations/groups/{id}"),
+            r#"{"title":"Harbor"}"#,
         ),
         get("/admin/rooms"),
         post("/social/meeting-rooms", r#"{"accessPolicy":"open"}"#),

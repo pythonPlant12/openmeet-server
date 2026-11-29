@@ -36,9 +36,8 @@ use crate::{
         meeting_participants, meeting_room_invitations, meeting_rooms, meeting_sessions, users,
     },
     social::{
-        GroupAccessPolicy,
         events::services::SocialResource,
-        hash_group_password,
+        groups::{models::GroupAccessPolicy, services::hash_group_password},
         notifications::services::create_notification,
         users::services::{user_avatar_url, user_search_pattern, validated_user_search_query},
     },

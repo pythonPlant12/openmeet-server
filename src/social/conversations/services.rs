@@ -22,7 +22,7 @@ use crate::{
     common::{ApiError, ApiResult},
     rooms::calls::services::{LiveCallResponse, live_calls_for_conversations},
     schema::{conversation_hidden_states, conversation_members, conversations},
-    social::models::GroupAccessPolicy,
+    social::groups::models::GroupAccessPolicy,
 };
 
 #[derive(Debug, Clone, Copy, Serialize)]

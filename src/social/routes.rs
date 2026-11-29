@@ -1,8 +1,8 @@
 use axum::Router;
 
 use super::{
-    badges, conversations, events, friends, gifs, groups::group_and_message_routes, link_previews,
-    messages, notifications, presence, users,
+    badges, conversations, events, friends, gifs, groups, link_previews, messages, notifications,
+    presence, users,
 };
 use crate::AppState;
 
@@ -19,7 +19,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .nest(
             "/conversations",
             conversations::routes()
-                .merge(group_and_message_routes())
+                .nest("/groups", groups::routes())
                 .merge(messages::routes()),
         )
 }

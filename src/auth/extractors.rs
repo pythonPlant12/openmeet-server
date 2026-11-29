@@ -152,12 +152,6 @@ impl FromRequestParts<AppState> for AdminUser {
     }
 }
 
-/// The signed-in user's ID from the `Authorization` header, for handlers that have not moved to
-/// [`CurrentUser`] yet. Removed once every feature takes the extractor.
-pub(crate) fn extract_user_id(jwt: &JwtConfig, headers: &HeaderMap) -> ApiResult<Uuid> {
-    user_id_from_headers(jwt, headers)
-}
-
 fn user_id_from_headers(jwt: &JwtConfig, headers: &HeaderMap) -> ApiResult<Uuid> {
     let authorization = headers
         .get(header::AUTHORIZATION)
