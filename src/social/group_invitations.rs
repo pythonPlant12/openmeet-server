@@ -17,13 +17,13 @@ use crate::{
     auth::extractors::extract_user_id,
     schema::{conversations, group_invitations, users},
     social::{
-        SocialResource,
         conversations::{
             ConversationError, add_member, authorize_group_admission, conversation_response,
             ensure_user_exists, group_avatar_url, group_member_role, group_policy, internal_error,
             load_group_for_update, publish_group_update, require_group_admin_for_update,
         },
         create_notification,
+        events::services::SocialResource,
         models::{
             AcceptGroupInvitationRequest, Conversation, ConversationResponse,
             CreateGroupInvitationRequest, GroupAccessPolicy, GroupInvitation,

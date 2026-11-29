@@ -19,12 +19,12 @@ use crate::{
         users,
     },
     social::{
-        SocialResource,
         avatars::delete_avatar,
         conversations::{
             ConversationError, disconnect_user_from_sfu_rooms, group_successor, internal_error,
             revoke_and_close_sfu_rooms,
         },
+        events::services::SocialResource,
         friends,
         models::NewRevokedSfuRoom,
     },

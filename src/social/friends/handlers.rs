@@ -27,8 +27,8 @@ use crate::{
     common::{ApiError, ApiResult},
     schema::{friendships, user_presence, users},
     social::{
-        SocialResource,
         avatars::user_avatar_url,
+        events::services::SocialResource,
         models::{UserPresence, UserStatus},
         notifications::{create_notification, delete_unread_notifications},
         presence::{self, Relationship},

@@ -28,9 +28,9 @@ use crate::{
         direct_message_requests, friendships, revoked_sfu_rooms, users,
     },
     social::{
-        SocialResource,
         avatars::{AvatarQuery, avatar_response, delete_avatar, store_avatar, user_avatar_url},
         call_sessions::live_calls_for_conversations,
+        events::services::SocialResource,
         group_invitations,
         handlers::{
             MAX_AVATAR_UPLOAD_BYTES, parse_avatar_upload, user_search_pattern,

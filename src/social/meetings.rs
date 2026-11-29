@@ -28,9 +28,9 @@ use crate::{
         meeting_sessions, users,
     },
     social::{
-        SocialEventHub, SocialResource,
         avatars::user_avatar_url,
         call_sessions::missed_call_sql,
+        events::services::{SocialEventHub, SocialResource},
         handlers::is_valid_room_id,
         meeting_rooms::room_policies,
         models::{GroupAccessPolicy, UserStatus},

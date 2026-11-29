@@ -17,8 +17,8 @@ use crate::{
     },
     schema::{friendships, user_presence, users},
     social::{
-        SocialResource,
         avatars::{AvatarQuery, avatar_response, delete_avatar, store_avatar, user_avatar_url},
+        events::services::SocialResource,
         friends,
         models::{
             ProfileRelationship, SearchUsersQuery, UpdateSelfProfileRequest, UserDiscovery,

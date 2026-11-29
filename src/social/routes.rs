@@ -5,7 +5,7 @@ use axum::{
 };
 
 use super::{
-    badges, call_session_routes, conversation_routes, friends,
+    badges, call_session_routes, conversation_routes, events, friends,
     gifs::gif_routes,
     handlers::{
         MAX_AVATAR_UPLOAD_BYTES, get_self_profile, get_user_avatar, get_user_profile,
@@ -14,7 +14,7 @@ use super::{
     link_previews,
     meeting_rooms::meeting_room_routes,
     meetings::meeting_session_routes,
-    notification_routes, social_events_handler, start_call_session,
+    notification_routes, start_call_session,
 };
 use crate::AppState;
 
@@ -35,7 +35,7 @@ pub(crate) fn routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_AVATAR_UPLOAD_BYTES)),
         )
         .route("/presence", post(update_presence))
-        .route("/events", get(social_events_handler))
+        .nest("/events", events::routes())
         .nest("/notifications", notification_routes())
         .nest("/badges", badges::routes())
         .route(

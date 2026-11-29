@@ -23,9 +23,9 @@ use crate::{
     db::DbPool,
     schema::{call_session_members, call_sessions, conversation_members, conversations, users},
     social::{
-        AlertCallKind, SocialAlert, SocialResource,
         avatars::user_avatar_url,
         conversations::group_avatar_url,
+        events::services::{AlertCallKind, SocialAlert, SocialResource},
         models::{
             CallSession, CallSessionJoinResponse, CallSessionMember, CallSessionResponse,
             CallSessionStartResponse, Conversation, IncomingCallSessionResponse, LiveCallResponse,

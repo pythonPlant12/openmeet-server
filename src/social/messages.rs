@@ -28,9 +28,9 @@ use crate::{
         conversation_messages, conversation_read_states, conversations, message_reactions, users,
     },
     social::{
-        SocialAlert, SocialResource,
         avatars::user_avatar_url,
         conversations::group_avatar_url,
+        events::services::{SocialAlert, SocialResource},
         models::{
             Conversation, ConversationMessage, ConversationMessageAttachment,
             ConversationMessageResponse, ConversationMessagesResponse,
