@@ -5,9 +5,8 @@ use uuid::Uuid;
 
 use crate::{
     schema::{
-        call_session_members, call_sessions, conversation_members,
-        conversation_message_attachments, conversation_messages, conversations,
-        direct_message_requests, group_invitations, revoked_sfu_rooms,
+        call_session_members, call_sessions, conversation_message_attachments,
+        conversation_messages, group_invitations, revoked_sfu_rooms,
     },
     social::users::models::UserStatus,
 };
@@ -40,76 +39,6 @@ impl GroupAccessPolicy {
             _ => None,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ConversationKind {
-    Group,
-    Direct,
-}
-
-impl ConversationKind {
-    pub fn from_db_value(value: &str) -> Option<Self> {
-        match value {
-            "group" => Some(Self::Group),
-            "direct" => Some(Self::Direct),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = conversations)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct Conversation {
-    pub id: Uuid,
-    pub kind: String,
-    pub creator_id: Uuid,
-    pub title: Option<String>,
-    pub access_policy: Option<String>,
-    pub password_hash: Option<String>,
-    pub direct_user_low_id: Option<Uuid>,
-    pub direct_user_high_id: Option<Uuid>,
-    pub group_code: Option<String>,
-    pub legacy_group_code: Option<String>,
-    pub avatar_key: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = conversations)]
-pub struct NewConversation {
-    pub id: Uuid,
-    pub kind: String,
-    pub creator_id: Uuid,
-    pub title: Option<String>,
-    pub access_policy: Option<String>,
-    pub password_hash: Option<String>,
-    pub direct_user_low_id: Option<Uuid>,
-    pub direct_user_high_id: Option<Uuid>,
-    pub group_code: Option<String>,
-    pub legacy_group_code: Option<String>,
-    pub avatar_key: Option<String>,
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = conversation_members)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct ConversationMember {
-    pub conversation_id: Uuid,
-    pub user_id: Uuid,
-    pub role: String,
-    pub joined_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = conversation_members)]
-pub struct NewConversationMember {
-    pub conversation_id: Uuid,
-    pub user_id: Uuid,
-    pub role: String,
 }
 
 #[derive(Debug, Queryable, Selectable)]
@@ -210,25 +139,6 @@ pub struct NewRevokedSfuRoom<'a> {
     pub sfu_room_id: &'a str,
 }
 
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = direct_message_requests)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct DirectMessageRequest {
-    pub id: Uuid,
-    pub requester_id: Uuid,
-    pub recipient_id: Uuid,
-    pub status: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = direct_message_requests)]
-pub struct NewDirectMessageRequest {
-    pub requester_id: Uuid,
-    pub recipient_id: Uuid,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RespondToCallSessionRequest {
@@ -326,12 +236,6 @@ pub struct UpdateConversationMemberRoleRequest {
     pub role: GroupMemberRole,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RespondToDirectMessageRequest {
-    pub accept: bool,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallSessionStartResponse {
@@ -368,27 +272,6 @@ pub struct CallSessionResponse {
     pub accepted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_id: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationResponse {
-    pub id: Uuid,
-    pub kind: ConversationKind,
-    pub title: Option<String>,
-    pub access_policy: Option<GroupAccessPolicy>,
-    pub group_code: Option<String>,
-    pub avatar_url: Option<String>,
-    pub role: Option<String>,
-    pub other_user_id: Option<Uuid>,
-    pub message_count: i64,
-    pub unread_count: i64,
-    pub marked_unread: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    /// The conversation's live call, if any. Only members receive a conversation, so a person's calls with
-    /// others are never visible through it.
-    pub live_call: Option<LiveCallResponse>,
 }
 
 /// A call that members of the conversation can join right now, with the users connected to it.
@@ -608,22 +491,6 @@ pub struct ConversationMessagesResponse {
     pub messages: Vec<ConversationMessageResponse>,
     pub next_before: Option<i64>,
     pub first_unread_sequence: Option<i64>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenDirectConversationResponse {
-    pub state: String,
-    pub conversation: Option<ConversationResponse>,
-    pub request_id: Option<Uuid>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectMessageRequestResponse {
-    pub id: Uuid,
-    pub requester_id: Uuid,
-    pub created_at: DateTime<Utc>,
 }
 
 #[cfg(test)]

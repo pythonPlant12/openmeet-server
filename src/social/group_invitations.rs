@@ -18,17 +18,21 @@ use crate::{
     schema::{conversations, group_invitations, users},
     social::{
         conversations::{
-            ConversationError, add_member, authorize_group_admission, conversation_response,
-            ensure_user_exists, group_avatar_url, group_member_role, group_policy, internal_error,
-            load_group_for_update, publish_group_update, require_group_admin_for_update,
+            models::Conversation,
+            services::{ConversationResponse, add_member, conversation_response, group_avatar_url},
         },
         events::services::SocialResource,
+        groups::{
+            ConversationError, authorize_group_admission, group_member_role, group_policy,
+            internal_error, load_group_for_update, publish_group_update,
+            require_group_admin_for_update,
+        },
         models::{
-            AcceptGroupInvitationRequest, Conversation, ConversationResponse,
-            CreateGroupInvitationRequest, GroupAccessPolicy, GroupInvitation,
-            GroupInvitationResponse, NewGroupInvitation,
+            AcceptGroupInvitationRequest, CreateGroupInvitationRequest, GroupAccessPolicy,
+            GroupInvitation, GroupInvitationResponse, NewGroupInvitation,
         },
         notifications::services::create_notification,
+        users::services::ensure_user_exists,
     },
 };
 

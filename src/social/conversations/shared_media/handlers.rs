@@ -1,13 +1,8 @@
-//! Shared media for a conversation, as on a contact or group profile: photos and videos, files, voice
-//! messages, links, and GIFs, each newest first. Attachments are sorted by how the chat shows them: GIFs
-//! and voice messages are named by the client that creates them, so they are told apart by file name.
-
 use std::collections::HashMap;
 
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::HeaderMap,
 };
 use chrono::{DateTime, Utc};
 use diesel::{
@@ -16,72 +11,25 @@ use diesel::{
     sql_types::Bool,
 };
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::serializers::{
+    SharedMediaCounts, SharedMediaItem, SharedMediaKind, SharedMediaPage, SharedMediaQuery,
+};
 use crate::{
     AppState,
-    auth::extractors::extract_user_id,
+    auth::CurrentUser,
     common::{ApiError, ApiResult},
     schema::{conversation_message_attachments as attachments, conversation_messages as messages},
     social::{
-        messages::{attachment_url, authorize_conversation_access},
+        conversations::services::authorize_conversation_access,
+        messages::attachment_url,
         models::{ConversationMessageAttachment, MessageAttachmentResponse, VoiceMessageDetails},
     },
 };
 
 const DEFAULT_PAGE_SIZE: i64 = 30;
 const MAX_PAGE_SIZE: i64 = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SharedMediaKind {
-    Media,
-    Files,
-    Voice,
-    Links,
-    Gifs,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SharedMediaQuery {
-    pub kind: SharedMediaKind,
-    pub before: Option<i64>,
-    pub limit: Option<i64>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMediaItem {
-    pub sequence: i64,
-    pub sender_id: Uuid,
-    pub sender_name: String,
-    pub created_at: DateTime<Utc>,
-    /// Set for every kind except links.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachment: Option<MessageAttachmentResponse>,
-    /// The message text, set for links only; the client finds the links in it as the chat does.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMediaPage {
-    pub items: Vec<SharedMediaItem>,
-    /// Pass as `before` for older items; absent on the last page.
-    pub next_before: Option<i64>,
-}
-
-#[derive(Debug, Default, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedMediaCounts {
-    pub media: i64,
-    pub files: i64,
-    pub voice: i64,
-    pub links: i64,
-    pub gifs: i64,
-}
 
 // The rules are constant SQL with no user input. Every attachment falls in exactly one tab.
 const IS_GIF: &str = "conversation_message_attachments.file_name LIKE 'giphy-%'";
@@ -121,16 +69,16 @@ fn validate_page(query: &SharedMediaQuery) -> ApiResult<i64> {
     Ok(limit)
 }
 
-pub(crate) async fn list_shared_media(
+// GET /social/conversations/{id}/shared
+pub(super) async fn list_shared_media(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: CurrentUser,
     Path(conversation_id): Path<Uuid>,
     Query(query): Query<SharedMediaQuery>,
 ) -> ApiResult<Json<SharedMediaPage>> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
     let limit = validate_page(&query)?;
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_conversation_access(&mut conn, conversation_id, user.id()).await?;
 
     let before = query.before.unwrap_or(i64::MAX);
     let page = match attachment_condition(query.kind) {
@@ -269,14 +217,14 @@ fn page_cursor(sequences: &mut Vec<i64>, limit: i64) -> Option<i64> {
     }
 }
 
-pub(crate) async fn shared_media_counts(
+// GET /social/conversations/{id}/shared/counts
+pub(super) async fn shared_media_counts(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: CurrentUser,
     Path(conversation_id): Path<Uuid>,
 ) -> ApiResult<Json<SharedMediaCounts>> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_conversation_access(&mut conn, conversation_id, user.id()).await?;
 
     let mut counts = HashMap::new();
     for kind in [
@@ -347,12 +295,5 @@ mod tests {
         assert_eq!(full, vec![9, 7]);
         let mut last = vec![9, 7];
         assert_eq!(page_cursor(&mut last, 2), None);
-    }
-
-    #[test]
-    fn reads_tab_names_from_the_query_string() {
-        let kind: SharedMediaKind = serde_json::from_str("\"gifs\"").unwrap();
-        assert_eq!(kind, SharedMediaKind::Gifs);
-        assert!(serde_json::from_str::<SharedMediaKind>("\"music\"").is_err());
     }
 }

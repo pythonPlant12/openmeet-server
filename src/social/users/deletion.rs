@@ -4,12 +4,12 @@
 //! account, so other members keep their history.
 //!
 //! Owners that have moved to the feature layout delete their rows through their `delete_user_data`
-//! service. The conversation, message, group, and call writes below stay inline until those features
-//! move and add their own services.
+//! service; conversations also passes on the user's groups and deletes the conversations that end with
+//! the account. The message and call writes below stay inline until those features move and add their
+//! own services.
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
@@ -21,16 +21,14 @@ use crate::{
     common::{ApiError, ApiResult},
     rooms::{history, meetings},
     schema::{
-        call_session_members, call_sessions, conversation_members,
-        conversation_message_attachments, conversation_messages, conversations, revoked_sfu_rooms,
-        users,
+        call_session_members, call_sessions, conversation_message_attachments,
+        conversation_messages, revoked_sfu_rooms, users,
     },
     social::{
-        conversations::{
-            disconnect_user_from_sfu_rooms, group_successor, revoke_and_close_sfu_rooms,
-        },
+        conversations,
         events::services::SocialResource,
         friends,
+        groups::{disconnect_user_from_sfu_rooms, revoke_and_close_sfu_rooms},
         models::NewRevokedSfuRoom,
         notifications, presence,
     },
@@ -115,63 +113,10 @@ async fn delete_account_rows(
     meetings::services::delete_user_data(conn, user_id).await?;
     history::services::delete_user_data(conn, user_id).await?;
 
-    let mut doomed: Vec<Uuid> = conversations::table
-        .filter(conversations::kind.eq("direct"))
-        .filter(
-            conversations::direct_user_low_id
-                .eq(user_id)
-                .or(conversations::direct_user_high_id.eq(user_id)),
-        )
-        .select(conversations::id)
-        .load(conn)
-        .await?;
-    let groups: Vec<(Uuid, Uuid)> = conversations::table
-        .inner_join(conversation_members::table)
-        .filter(conversations::kind.eq("group"))
-        .filter(conversation_members::user_id.eq(user_id))
-        .select((conversations::id, conversations::creator_id))
-        .for_update()
-        .load(conn)
-        .await?;
-    let mut kept = Vec::new();
-    for (group_id, creator_id) in groups {
-        let members: Vec<(Uuid, String, DateTime<Utc>)> = conversation_members::table
-            .filter(conversation_members::conversation_id.eq(group_id))
-            .select((
-                conversation_members::user_id,
-                conversation_members::role,
-                conversation_members::joined_at,
-            ))
-            .load(conn)
-            .await?;
-        let Some(successor) = group_successor(&members, user_id) else {
-            doomed.push(group_id);
-            continue;
-        };
-        if creator_id == user_id {
-            diesel::update(conversations::table.find(group_id))
-                .set(conversations::creator_id.eq(successor))
-                .execute(conn)
-                .await?;
-            diesel::update(
-                conversation_members::table
-                    .filter(conversation_members::conversation_id.eq(group_id))
-                    .filter(conversation_members::user_id.eq(successor)),
-            )
-            .set(conversation_members::role.eq("creator"))
-            .execute(conn)
-            .await?;
-        }
-        deleted.conversation_recipients.extend(
-            members
-                .iter()
-                .map(|(id, _, _)| *id)
-                .filter(|id| *id != user_id),
-        );
-        kept.push(group_id);
-    }
-
-    delete_conversations(conn, &doomed, &mut deleted).await?;
+    let released = conversations::services::release_user_conversations(conn, user_id).await?;
+    deleted.conversation_recipients = released.recipients;
+    delete_conversations(conn, &released.ended, &mut deleted).await?;
+    let kept = released.kept_groups;
 
     // Expired calls can still hold SFU peers until every participant leaves.
     let (left_call_ids, left_room_ids): (Vec<Uuid>, Vec<String>) = call_sessions::table
@@ -206,11 +151,7 @@ async fn delete_account_rows(
         .set(call_sessions::initiator_id.eq(DELETED_USER_ID))
         .execute(conn)
         .await?;
-    // A group can still name the user as creator after they left it; the group itself stays.
-    diesel::update(conversations::table.filter(conversations::creator_id.eq(user_id)))
-        .set(conversations::creator_id.eq(DELETED_USER_ID))
-        .execute(conn)
-        .await?;
+    conversations::services::delete_user_data(conn, user_id).await?;
     auth::services::delete_user_data(conn, user_id).await?;
 
     deleted.conversation_recipients.remove(&user_id);
@@ -218,7 +159,8 @@ async fn delete_account_rows(
     Ok(deleted)
 }
 
-/// Deletes conversations that end with the account, and records their calls and stored files.
+/// Deletes conversations that end with the account, and records their calls and stored files first, since
+/// those rows go with the conversations.
 async fn delete_conversations(
     conn: &mut AsyncPgConnection,
     conversation_ids: &[Uuid],
@@ -227,13 +169,6 @@ async fn delete_conversations(
     if conversation_ids.is_empty() {
         return Ok(());
     }
-    deleted.conversation_recipients.extend(
-        conversation_members::table
-            .filter(conversation_members::conversation_id.eq_any(conversation_ids))
-            .select(conversation_members::user_id)
-            .load::<Uuid>(conn)
-            .await?,
-    );
     deleted.call_recipients.extend(
         call_session_members::table
             .inner_join(call_sessions::table)
@@ -255,16 +190,6 @@ async fn delete_conversations(
         .select(conversation_message_attachments::storage_key)
         .load(conn)
         .await?;
-    deleted.avatar_keys.extend(
-        conversations::table
-            .filter(conversations::id.eq_any(conversation_ids))
-            .select(conversations::avatar_key)
-            .load::<Option<String>>(conn)
-            .await?
-            .into_iter()
-            .flatten(),
-    );
-
     let tombstones = deleted
         .revoked_room_ids
         .iter()
@@ -277,9 +202,9 @@ async fn delete_conversations(
             .execute(conn)
             .await?;
     }
-    diesel::delete(conversations::table.filter(conversations::id.eq_any(conversation_ids)))
-        .execute(conn)
-        .await?;
+    deleted
+        .avatar_keys
+        .extend(conversations::services::delete_conversations(conn, conversation_ids).await?);
     Ok(())
 }
 

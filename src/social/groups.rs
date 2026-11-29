@@ -1,3 +1,7 @@
+//! Groups, their members, invitations, and avatars, plus the message routes, until groups and messages
+//! move to the feature layout. Group writes to the conversation tables go through
+//! `social::conversations::services`.
+
 use std::collections::HashSet;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
@@ -11,49 +15,55 @@ use axum::{
 use chrono::{DateTime, Utc};
 use diesel::{
     deserialize::QueryableByName,
-    dsl::{exists, not},
+    dsl::exists,
     prelude::*,
     sql_query,
-    sql_types::{Array, BigInt, Bool, Nullable, Text, Timestamptz, Uuid as SqlUuid},
+    sql_types::{BigInt, Nullable, Text, Timestamptz, Uuid as SqlUuid},
 };
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::{extractors::extract_user_id, models::DELETED_USER_ID},
+    auth::extractors::extract_user_id,
+    common::ApiError,
     schema::{
-        call_session_members, call_sessions, conversation_hidden_states, conversation_members,
-        conversation_message_attachments, conversation_messages, conversations,
-        direct_message_requests, friendships, revoked_sfu_rooms, users,
+        call_session_members, call_sessions, conversation_members,
+        conversation_message_attachments, conversation_messages, conversations, friendships,
+        revoked_sfu_rooms, users,
     },
     social::{
-        call_sessions::live_calls_for_conversations,
+        conversations::{
+            models::{Conversation, NewConversation},
+            services::{
+                ConversationKind, ConversationResponse, add_member, conversation_response,
+                delete_conversations, group_avatar_url, group_avatar_url_with_revision,
+                insert_group, pass_group_ownership, remove_member, set_group_avatar,
+                set_member_role, update_group as update_group_row, user_conversations,
+            },
+        },
         events::services::SocialResource,
+        friends::services::are_friends,
         group_invitations,
         messages::{
             create_message, create_message_with_attachments, get_message_attachment, list_messages,
-            mark_conversation_read, mark_conversation_unread, toggle_message_reaction,
+            toggle_message_reaction,
         },
         models::{
-            AddConversationMemberRequest, Conversation, ConversationKind, ConversationMember,
-            ConversationResponse, CreateGroupRequest, DirectMessageRequest,
-            DirectMessageRequestResponse, GroupAccessPolicy, GroupCandidate, GroupCandidatesPage,
-            GroupCandidatesQuery, GroupCodeInfoRequest, GroupInfoResponse, GroupMemberResponse,
-            GroupMembersPage, GroupSearchPage, GroupSearchQuery, GroupSearchResult,
-            JoinGroupByCodeRequest, JoinGroupRequest, NewConversation, NewConversationMember,
-            NewDirectMessageRequest, NewRevokedSfuRoom, OpenDirectConversationResponse, PageQuery,
-            RespondToDirectMessageRequest, UpdateConversationMemberRoleRequest,
-            UpdateGroupPolicyRequest, UpdateGroupRequest,
+            AddConversationMemberRequest, CreateGroupRequest, GroupAccessPolicy, GroupCandidate,
+            GroupCandidatesPage, GroupCandidatesQuery, GroupCodeInfoRequest, GroupInfoResponse,
+            GroupMemberResponse, GroupMembersPage, GroupSearchPage, GroupSearchQuery,
+            GroupSearchResult, JoinGroupByCodeRequest, JoinGroupRequest, NewRevokedSfuRoom,
+            PageQuery, UpdateConversationMemberRoleRequest, UpdateGroupPolicyRequest,
+            UpdateGroupRequest,
         },
         presence::services::visible_group_member_presence,
-        shared_media::{list_shared_media, shared_media_counts},
         users::{
             models::UserStatus,
             services::{
                 AvatarQuery, MAX_AVATAR_UPLOAD_BYTES, avatar_response, delete_avatar,
-                parse_avatar_upload, store_avatar, user_avatar_url, user_search_pattern,
-                validated_user_search_query,
+                ensure_user_exists, parse_avatar_upload, store_avatar, user_avatar_url,
+                user_search_pattern, validated_user_search_query,
             },
         },
     },
@@ -89,9 +99,17 @@ impl From<diesel::result::Error> for ConversationError {
     }
 }
 
-pub fn conversation_routes() -> Router<AppState> {
+impl From<ApiError> for ConversationError {
+    fn from(error: ApiError) -> Self {
+        let (status, message) = error.into();
+        Self { status, message }
+    }
+}
+
+/// The group, group invitation, and message routes under `/social/conversations`. The conversations
+/// feature's own routes are merged beside them.
+pub(super) fn group_and_message_routes() -> Router<AppState> {
     Router::new()
-        .route("/", get(list_conversations))
         .route("/groups", get(list_groups).post(create_group))
         .route("/groups/code/info", post(get_group_info_by_code))
         .route("/groups/code/join", post(join_group_by_code))
@@ -138,15 +156,7 @@ pub fn conversation_routes() -> Router<AppState> {
             post(update_group_member_role),
         )
         .route("/groups/{id}", delete(delete_group).patch(update_group))
-        .route("/direct/requests", get(list_direct_message_requests))
-        .route("/direct/{user_id}", post(open_direct_conversation))
-        .route(
-            "/direct/requests/{id}/respond",
-            post(respond_to_direct_message_request),
-        )
         .route("/{id}/messages", get(list_messages).post(create_message))
-        .route("/{id}/shared", get(list_shared_media))
-        .route("/{id}/shared/counts", get(shared_media_counts))
         .route(
             "/{id}/messages/attachments",
             post(create_message_with_attachments).layer(DefaultBodyLimit::max(
@@ -161,104 +171,15 @@ pub fn conversation_routes() -> Router<AppState> {
             "/{id}/messages/{sequence}/reactions",
             post(toggle_message_reaction),
         )
-        .route("/{id}/read", post(mark_conversation_read))
-        .route("/{id}/unread", post(mark_conversation_unread))
-        .route("/{id}", delete(hide_direct_conversation))
-}
-
-async fn list_conversations(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Vec<ConversationResponse>> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-
-    let memberships: Vec<ConversationMember> = conversation_members::table
-        .filter(conversation_members::user_id.eq(user_id))
-        .select(ConversationMember::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
-    let member_roles = memberships
-        .iter()
-        .map(|member| (member.conversation_id, member.role.clone()))
-        .collect::<std::collections::HashMap<_, _>>();
-    let group_ids = memberships
-        .iter()
-        .map(|member| member.conversation_id)
-        .collect::<Vec<_>>();
-
-    let mut groups: Vec<Conversation> = conversations::table
-        .filter(conversations::kind.eq("group"))
-        .filter(conversations::id.eq_any(group_ids))
-        .select(Conversation::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
-    let mut direct: Vec<Conversation> = conversations::table
-        .filter(conversations::kind.eq("direct"))
-        .filter(not(exists(
-            conversation_hidden_states::table
-                .filter(conversation_hidden_states::conversation_id.eq(conversations::id))
-                .filter(conversation_hidden_states::user_id.eq(user_id)),
-        )))
-        .filter(
-            conversations::direct_user_low_id
-                .eq(user_id)
-                .or(conversations::direct_user_high_id.eq(user_id)),
-        )
-        .select(Conversation::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
-
-    groups.append(&mut direct);
-    let mut response = groups
-        .iter()
-        .map(|conversation| {
-            conversation_response(
-                conversation,
-                user_id,
-                member_roles.get(&conversation.id).cloned(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let message_counts = message_counts_for_conversations(
-        &mut conn,
-        user_id,
-        &response
-            .iter()
-            .map(|conversation| conversation.id)
-            .collect::<Vec<_>>(),
-    )
-    .await?;
-    let mut live_calls = live_calls_for_conversations(
-        &mut conn,
-        &response
-            .iter()
-            .map(|conversation| conversation.id)
-            .collect::<Vec<_>>(),
-        Utc::now(),
-    )
-    .await
-    .map_err(internal_error)?;
-    for conversation in &mut response {
-        let counts = message_counts.get(&conversation.id);
-        conversation.message_count = counts.map(|counts| counts.message_count).unwrap_or(0);
-        conversation.unread_count = counts.map(|counts| counts.unread_count).unwrap_or(0);
-        conversation.marked_unread = counts.is_some_and(|counts| counts.marked_unread);
-        conversation.live_call = live_calls.remove(&conversation.id);
-    }
-    response.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-
-    Ok(Json(response))
 }
 
 async fn list_groups(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Vec<ConversationResponse>> {
-    let Json(mut conversations) = list_conversations(State(state), headers).await?;
+    let user_id = extract_user_id(&state.jwt, &headers)?;
+    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conversations = user_conversations(&mut conn, user_id).await?;
     conversations.retain(|conversation| matches!(conversation.kind, ConversationKind::Group));
     Ok(Json(conversations))
 }
@@ -279,11 +200,12 @@ async fn create_group(
     let initial_member_ids = member_ids.clone();
     let access_policy = request.access_policy;
     let conversation: Conversation = conn
-        .transaction(async move |conn| {
-            validate_initial_member_friendships(conn, user_id, &member_ids, access_policy).await?;
+        .transaction(
+            async move |conn| -> Result<Conversation, ConversationError> {
+                validate_initial_member_friendships(conn, user_id, &member_ids, access_policy)
+                    .await?;
 
-            let conversation: Conversation = diesel::insert_into(conversations::table)
-                .values(NewConversation {
+                let group = NewConversation {
                     id: group_id,
                     kind: "group".to_string(),
                     creator_id: user_id,
@@ -295,32 +217,10 @@ async fn create_group(
                     group_code: Some(group_code),
                     legacy_group_code: None,
                     avatar_key: None,
-                })
-                .returning(Conversation::as_returning())
-                .get_result(conn)
-                .await?;
-            let mut members = Vec::with_capacity(member_ids.len() + 1);
-            members.push(NewConversationMember {
-                conversation_id: conversation.id,
-                user_id,
-                role: "creator".to_string(),
-            });
-            members.extend(
-                member_ids
-                    .into_iter()
-                    .map(|member_id| NewConversationMember {
-                        conversation_id: conversation.id,
-                        user_id: member_id,
-                        role: "member".to_string(),
-                    }),
-            );
-            diesel::insert_into(conversation_members::table)
-                .values(&members)
-                .execute(conn)
-                .await?;
-
-            Ok(conversation)
-        })
+                };
+                Ok(insert_group(conn, group, &member_ids).await?)
+            },
+        )
         .await
         .map_err(ConversationError::into_api_error)?;
 
@@ -870,16 +770,8 @@ async fn update_group_impl(
             } else {
                 None
             };
-            let updated: Conversation = diesel::update(conversations::table.find(group_id))
-                .set((
-                    conversations::title.eq(title),
-                    conversations::access_policy.eq(access_policy.as_db_value()),
-                    conversations::password_hash.eq(password_hash),
-                    conversations::updated_at.eq(Utc::now()),
-                ))
-                .returning(Conversation::as_returning())
-                .get_result(conn)
-                .await?;
+            let updated =
+                update_group_row(conn, group_id, title, access_policy, password_hash).await?;
 
             Ok((updated, role))
         })
@@ -939,21 +831,10 @@ async fn remove_group_member(
                 )
                     .into());
             }
-            let deleted = diesel::delete(
-                conversation_members::table
-                    .filter(conversation_members::conversation_id.eq(group_id))
-                    .filter(conversation_members::user_id.eq(member_id)),
-            )
-            .execute(conn)
-            .await?;
-            if deleted == 0 {
+            if !remove_member(conn, group_id, member_id).await? {
                 return Err((StatusCode::NOT_FOUND, "Group member not found".to_string()).into());
             }
             let room_ids = revoke_group_call_memberships(conn, group_id, member_id).await?;
-            diesel::update(conversations::table.find(group_id))
-                .set(conversations::updated_at.eq(Utc::now()))
-                .execute(conn)
-                .await?;
             Ok(room_ids)
         })
         .await
@@ -978,40 +859,18 @@ async fn leave_group(
             let group = load_group_for_update(conn, group_id).await?;
             if group.creator_id == user_id {
                 // The owner can leave too: the group passes to the next person in line.
-                let members: Vec<(Uuid, String, DateTime<Utc>)> = conversation_members::table
-                    .filter(conversation_members::conversation_id.eq(group_id))
-                    .select((
-                        conversation_members::user_id,
-                        conversation_members::role,
-                        conversation_members::joined_at,
-                    ))
-                    .load(conn)
-                    .await?;
-                let successor = group_successor(&members, user_id).ok_or((
-                    StatusCode::CONFLICT,
-                    "You are the only member. Remove the group instead.".to_string(),
-                ))?;
-                diesel::update(conversations::table.find(group_id))
-                    .set(conversations::creator_id.eq(successor))
-                    .execute(conn)
-                    .await?;
-                diesel::update(
-                    conversation_members::table
-                        .filter(conversation_members::conversation_id.eq(group_id))
-                        .filter(conversation_members::user_id.eq(successor)),
-                )
-                .set(conversation_members::role.eq("creator"))
-                .execute(conn)
-                .await?;
+                if pass_group_ownership(conn, group_id, user_id)
+                    .await?
+                    .is_none()
+                {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "You are the only member. Remove the group instead.".to_string(),
+                    )
+                        .into());
+                }
             }
-            let deleted = diesel::delete(
-                conversation_members::table
-                    .filter(conversation_members::conversation_id.eq(group_id))
-                    .filter(conversation_members::user_id.eq(user_id)),
-            )
-            .execute(conn)
-            .await?;
-            if deleted == 0 {
+            if !remove_member(conn, group_id, user_id).await? {
                 return Err((
                     StatusCode::NOT_FOUND,
                     "Group membership not found".to_string(),
@@ -1019,7 +878,6 @@ async fn leave_group(
                     .into());
             }
             let room_ids = revoke_group_call_memberships(conn, group_id, user_id).await?;
-            touch_group(conn, group_id).await?;
             Ok(room_ids)
         })
         .await
@@ -1030,19 +888,6 @@ async fn leave_group(
         .publish([user_id], SocialResource::Calls);
     disconnect_user_from_sfu_rooms(&state, &room_ids, user_id).await;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Who owns a group after its owner leaves: the admin who joined first, otherwise the member who joined first.
-pub(super) fn group_successor(
-    members: &[(Uuid, String, DateTime<Utc>)],
-    leaving: Uuid,
-) -> Option<Uuid> {
-    let staying = || members.iter().filter(|(id, _, _)| *id != leaving);
-    staying()
-        .filter(|(_, role, _)| role == "admin")
-        .min_by_key(|(_, _, joined_at)| *joined_at)
-        .or_else(|| staying().min_by_key(|(_, _, joined_at)| *joined_at))
-        .map(|(id, _, _)| *id)
 }
 
 async fn delete_group(
@@ -1104,9 +949,7 @@ async fn delete_group(
                     .execute(conn)
                     .await?;
             }
-            diesel::delete(conversations::table.find(group_id))
-                .execute(conn)
-                .await?;
+            delete_conversations(conn, &[group_id]).await?;
             Ok((
                 member_ids,
                 call_recipients,
@@ -1180,13 +1023,7 @@ async fn remove_group_avatar(
             let Some(avatar_key) = group.avatar_key else {
                 return Ok(None);
             };
-            diesel::update(conversations::table.find(group_id))
-                .set((
-                    conversations::avatar_key.eq(None::<String>),
-                    conversations::updated_at.eq(Utc::now()),
-                ))
-                .execute(conn)
-                .await?;
+            set_group_avatar(conn, group_id, None).await?;
             Ok(Some(avatar_key))
         })
         .await
@@ -1239,14 +1076,7 @@ async fn upload_group_avatar(
         .transaction(async move |conn| {
             let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
             let previous_avatar_key = group.avatar_key;
-            let updated: Conversation = diesel::update(conversations::table.find(group_id))
-                .set((
-                    conversations::avatar_key.eq(Some(&stored_key)),
-                    conversations::updated_at.eq(Utc::now()),
-                ))
-                .returning(Conversation::as_returning())
-                .get_result(conn)
-                .await?;
+            let updated = set_group_avatar(conn, group_id, Some(&stored_key)).await?;
             Ok((updated, role, previous_avatar_key))
         })
         .await;
@@ -1270,48 +1100,6 @@ async fn upload_group_avatar(
     publish_group_update(&state, &mut conn, group_id, &[]).await;
 
     Ok(Json(conversation_response(&updated, user_id, Some(role))?))
-}
-
-async fn hide_direct_conversation(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(conversation_id): Path<Uuid>,
-) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    let conversation: Conversation = conversations::table
-        .find(conversation_id)
-        .select(Conversation::as_select())
-        .first(&mut conn)
-        .await
-        .optional()
-        .map_err(internal_error)?
-        .ok_or((StatusCode::NOT_FOUND, "Conversation not found".to_string()))?;
-
-    if conversation.kind != "direct"
-        || (conversation.direct_user_low_id != Some(user_id)
-            && conversation.direct_user_high_id != Some(user_id))
-    {
-        return Err((StatusCode::NOT_FOUND, "Conversation not found".to_string()));
-    }
-
-    diesel::insert_into(conversation_hidden_states::table)
-        .values((
-            conversation_hidden_states::conversation_id.eq(conversation_id),
-            conversation_hidden_states::user_id.eq(user_id),
-        ))
-        .on_conflict((
-            conversation_hidden_states::conversation_id,
-            conversation_hidden_states::user_id,
-        ))
-        .do_nothing()
-        .execute(&mut conn)
-        .await
-        .map_err(internal_error)?;
-    state
-        .social_events
-        .publish([user_id], SocialResource::Conversations);
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn update_group_member_role(
@@ -1338,250 +1126,15 @@ async fn update_group_member_role(
             )
                 .into());
         }
-        let updated = diesel::update(
-            conversation_members::table
-                .filter(conversation_members::conversation_id.eq(group_id))
-                .filter(conversation_members::user_id.eq(member_id)),
-        )
-        .set(conversation_members::role.eq(request.role.as_db_value()))
-        .execute(conn)
-        .await?;
-        if updated == 0 {
+        if !set_member_role(conn, group_id, member_id, request.role.as_db_value()).await? {
             return Err((StatusCode::NOT_FOUND, "Group member not found".to_string()).into());
         }
-        touch_group(conn, group_id).await?;
         Ok(())
     })
     .await
     .map_err(ConversationError::into_api_error)?;
     publish_group_update(&state, &mut conn, group_id, &[]).await;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn open_direct_conversation(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(target_id): Path<Uuid>,
-) -> ApiResult<OpenDirectConversationResponse> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    if target_id == user_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Cannot open a direct conversation with yourself".to_string(),
-        ));
-    }
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    ensure_user_exists(&mut conn, target_id).await?;
-
-    if let Some(conversation) = find_direct_conversation(&mut conn, user_id, target_id).await? {
-        diesel::delete(
-            conversation_hidden_states::table
-                .filter(conversation_hidden_states::conversation_id.eq(conversation.id))
-                .filter(conversation_hidden_states::user_id.eq(user_id)),
-        )
-        .execute(&mut conn)
-        .await
-        .map_err(internal_error)?;
-        state
-            .social_events
-            .publish([user_id], SocialResource::Conversations);
-        return Ok(Json(OpenDirectConversationResponse {
-            state: "available".to_string(),
-            conversation: Some(conversation_response(&conversation, user_id, None)?),
-            request_id: None,
-        }));
-    }
-
-    if are_accepted_friends(&mut conn, user_id, target_id).await? {
-        let conversation = conn
-            .transaction(async move |conn| {
-                let conversation = ensure_direct_conversation(conn, user_id, target_id).await?;
-                resolve_pending_direct_request(conn, user_id, target_id).await?;
-                Ok(conversation)
-            })
-            .await
-            .map_err(ConversationError::into_api_error)?;
-        diesel::delete(
-            conversation_hidden_states::table
-                .filter(conversation_hidden_states::conversation_id.eq(conversation.id))
-                .filter(conversation_hidden_states::user_id.eq(user_id)),
-        )
-        .execute(&mut conn)
-        .await
-        .map_err(internal_error)?;
-        state
-            .social_events
-            .publish([user_id, target_id], SocialResource::Conversations);
-        return Ok(Json(OpenDirectConversationResponse {
-            state: "available".to_string(),
-            conversation: Some(conversation_response(&conversation, user_id, None)?),
-            request_id: None,
-        }));
-    }
-
-    let existing: Option<DirectMessageRequest> = direct_message_requests::table
-        .filter(
-            direct_message_requests::requester_id
-                .eq(user_id)
-                .and(direct_message_requests::recipient_id.eq(target_id))
-                .or(direct_message_requests::requester_id
-                    .eq(target_id)
-                    .and(direct_message_requests::recipient_id.eq(user_id))),
-        )
-        .select(DirectMessageRequest::as_select())
-        .first(&mut conn)
-        .await
-        .optional()
-        .map_err(internal_error)?;
-    if let Some(request) = existing {
-        if request.requester_id == user_id && request.status == "pending" {
-            return Ok(Json(OpenDirectConversationResponse {
-                state: "pending".to_string(),
-                conversation: None,
-                request_id: Some(request.id),
-            }));
-        }
-        if request.status == "accepted" {
-            let conversation = ensure_direct_conversation(&mut conn, user_id, target_id).await?;
-            state
-                .social_events
-                .publish([user_id, target_id], SocialResource::Conversations);
-            return Ok(Json(OpenDirectConversationResponse {
-                state: "available".to_string(),
-                conversation: Some(conversation_response(&conversation, user_id, None)?),
-                request_id: Some(request.id),
-            }));
-        }
-        return Err((
-            StatusCode::CONFLICT,
-            "A direct-message request already exists for these users".to_string(),
-        ));
-    }
-
-    let request: DirectMessageRequest = diesel::insert_into(direct_message_requests::table)
-        .values(NewDirectMessageRequest {
-            requester_id: user_id,
-            recipient_id: target_id,
-        })
-        .returning(DirectMessageRequest::as_returning())
-        .get_result(&mut conn)
-        .await
-        .map_err(|error| match error {
-            diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            ) => (
-                StatusCode::CONFLICT,
-                "A direct-message request already exists for these users".to_string(),
-            ),
-            _ => internal_error(error),
-        })?;
-
-    state
-        .social_events
-        .publish([target_id], SocialResource::Conversations);
-
-    Ok(Json(OpenDirectConversationResponse {
-        state: "pending".to_string(),
-        conversation: None,
-        request_id: Some(request.id),
-    }))
-}
-
-async fn list_direct_message_requests(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Vec<DirectMessageRequestResponse>> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    let requests: Vec<DirectMessageRequest> = direct_message_requests::table
-        .filter(direct_message_requests::recipient_id.eq(user_id))
-        .filter(direct_message_requests::status.eq("pending"))
-        .order(direct_message_requests::created_at.desc())
-        .select(DirectMessageRequest::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
-
-    Ok(Json(
-        requests
-            .into_iter()
-            .map(|request| DirectMessageRequestResponse {
-                id: request.id,
-                requester_id: request.requester_id,
-                created_at: request.created_at,
-            })
-            .collect(),
-    ))
-}
-
-async fn respond_to_direct_message_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(request_id): Path<Uuid>,
-    Json(request): Json<RespondToDirectMessageRequest>,
-) -> ApiResult<OpenDirectConversationResponse> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    let (direct_request, conversation): (DirectMessageRequest, Option<Conversation>) = conn
-        .transaction(async move |conn| {
-            let status = if request.accept {
-                "accepted"
-            } else {
-                "declined"
-            };
-            let direct_request: DirectMessageRequest = diesel::update(
-                direct_message_requests::table
-                    .filter(direct_message_requests::id.eq(request_id))
-                    .filter(direct_message_requests::recipient_id.eq(user_id))
-                    .filter(direct_message_requests::status.eq("pending")),
-            )
-            .set((
-                direct_message_requests::status.eq(status),
-                direct_message_requests::updated_at.eq(Utc::now()),
-            ))
-            .returning(DirectMessageRequest::as_returning())
-            .get_result(conn)
-            .await
-            .map_err(|error| match error {
-                diesel::result::Error::NotFound => (
-                    StatusCode::NOT_FOUND,
-                    "Direct-message request is no longer available".to_string(),
-                ),
-                _ => internal_error(error),
-            })?;
-
-            let conversation = if request.accept {
-                Some(ensure_direct_conversation(conn, user_id, direct_request.requester_id).await?)
-            } else {
-                None
-            };
-
-            Ok((direct_request, conversation))
-        })
-        .await
-        .map_err(ConversationError::into_api_error)?;
-
-    state.social_events.publish(
-        [direct_request.requester_id, direct_request.recipient_id],
-        SocialResource::Conversations,
-    );
-
-    if !request.accept {
-        return Ok(Json(OpenDirectConversationResponse {
-            state: "declined".to_string(),
-            conversation: None,
-            request_id: Some(direct_request.id),
-        }));
-    }
-
-    let conversation =
-        conversation.expect("accepted direct-message requests create a conversation");
-    Ok(Json(OpenDirectConversationResponse {
-        state: "available".to_string(),
-        conversation: Some(conversation_response(&conversation, user_id, None)?),
-        request_id: Some(direct_request.id),
-    }))
 }
 
 async fn load_group(
@@ -1797,7 +1350,10 @@ async fn is_friends_with_every_member(
         .await
         .map_err(internal_error)?;
     for member_id in member_ids {
-        if member_id != candidate_id && !are_accepted_friends(conn, candidate_id, member_id).await?
+        if member_id != candidate_id
+            && !are_friends(conn, candidate_id, member_id)
+                .await
+                .map_err(internal_error)?
         {
             return Ok(false);
         }
@@ -1924,29 +1480,6 @@ pub(super) async fn publish_group_update(
     }
 }
 
-async fn are_accepted_friends(
-    conn: &mut diesel_async::AsyncPgConnection,
-    first_user_id: Uuid,
-    second_user_id: Uuid,
-) -> Result<bool, (StatusCode, String)> {
-    friendships::table
-        .filter(friendships::status.eq("accepted"))
-        .filter(
-            friendships::requester_id
-                .eq(first_user_id)
-                .and(friendships::addressee_id.eq(second_user_id))
-                .or(friendships::requester_id
-                    .eq(second_user_id)
-                    .and(friendships::addressee_id.eq(first_user_id))),
-        )
-        .select(friendships::id)
-        .first::<Uuid>(conn)
-        .await
-        .optional()
-        .map(|friendship| friendship.is_some())
-        .map_err(internal_error)
-}
-
 async fn validate_initial_member_friendships(
     conn: &mut diesel_async::AsyncPgConnection,
     creator_id: Uuid,
@@ -2013,256 +1546,6 @@ fn canonical_user_pair(first: Uuid, second: Uuid) -> (Uuid, Uuid) {
     } else {
         (second, first)
     }
-}
-
-pub(super) async fn add_member(
-    conn: &mut diesel_async::AsyncPgConnection,
-    group_id: Uuid,
-    user_id: Uuid,
-) -> Result<(), (StatusCode, String)> {
-    diesel::insert_into(conversation_members::table)
-        .values(NewConversationMember {
-            conversation_id: group_id,
-            user_id,
-            role: "member".to_string(),
-        })
-        .on_conflict((
-            conversation_members::conversation_id,
-            conversation_members::user_id,
-        ))
-        .do_nothing()
-        .execute(conn)
-        .await
-        .map_err(internal_error)?;
-    touch_group(conn, group_id).await
-}
-
-async fn touch_group(
-    conn: &mut diesel_async::AsyncPgConnection,
-    group_id: Uuid,
-) -> Result<(), (StatusCode, String)> {
-    diesel::update(conversations::table.find(group_id))
-        .set(conversations::updated_at.eq(Utc::now()))
-        .execute(conn)
-        .await
-        .map_err(internal_error)?;
-    Ok(())
-}
-
-pub(super) async fn ensure_user_exists(
-    conn: &mut diesel_async::AsyncPgConnection,
-    user_id: Uuid,
-) -> Result<(), (StatusCode, String)> {
-    users::table
-        .find(user_id)
-        .filter(users::id.ne(DELETED_USER_ID))
-        .select(users::id)
-        .first::<Uuid>(conn)
-        .await
-        .map(|_| ())
-        .map_err(|error| match error {
-            diesel::result::Error::NotFound => {
-                (StatusCode::NOT_FOUND, "User not found".to_string())
-            }
-            _ => internal_error(error),
-        })
-}
-
-async fn ensure_direct_conversation(
-    conn: &mut diesel_async::AsyncPgConnection,
-    first_user_id: Uuid,
-    second_user_id: Uuid,
-) -> Result<Conversation, (StatusCode, String)> {
-    let (low_id, high_id) = if first_user_id < second_user_id {
-        (first_user_id, second_user_id)
-    } else {
-        (second_user_id, first_user_id)
-    };
-
-    diesel::insert_into(conversations::table)
-        .values(NewConversation {
-            id: Uuid::new_v4(),
-            kind: "direct".to_string(),
-            creator_id: first_user_id,
-            title: None,
-            access_policy: None,
-            password_hash: None,
-            direct_user_low_id: Some(low_id),
-            direct_user_high_id: Some(high_id),
-            group_code: None,
-            legacy_group_code: None,
-            avatar_key: None,
-        })
-        .on_conflict((
-            conversations::direct_user_low_id,
-            conversations::direct_user_high_id,
-        ))
-        .do_nothing()
-        .execute(conn)
-        .await
-        .map_err(internal_error)?;
-
-    // Direct access is derived from immutable pair columns, never membership rows.
-    find_direct_conversation(conn, first_user_id, second_user_id)
-        .await?
-        .ok_or_else(|| internal_error("direct conversation was not created"))
-}
-
-async fn resolve_pending_direct_request(
-    conn: &mut diesel_async::AsyncPgConnection,
-    first_user_id: Uuid,
-    second_user_id: Uuid,
-) -> Result<(), (StatusCode, String)> {
-    diesel::update(
-        direct_message_requests::table
-            .filter(direct_message_requests::status.eq("pending"))
-            .filter(
-                direct_message_requests::requester_id
-                    .eq(first_user_id)
-                    .and(direct_message_requests::recipient_id.eq(second_user_id))
-                    .or(direct_message_requests::requester_id
-                        .eq(second_user_id)
-                        .and(direct_message_requests::recipient_id.eq(first_user_id))),
-            ),
-    )
-    .set((
-        direct_message_requests::status.eq("accepted"),
-        direct_message_requests::updated_at.eq(Utc::now()),
-    ))
-    .execute(conn)
-    .await
-    .map_err(internal_error)?;
-    Ok(())
-}
-
-async fn find_direct_conversation(
-    conn: &mut diesel_async::AsyncPgConnection,
-    first_user_id: Uuid,
-    second_user_id: Uuid,
-) -> Result<Option<Conversation>, (StatusCode, String)> {
-    let (low_id, high_id) = if first_user_id < second_user_id {
-        (first_user_id, second_user_id)
-    } else {
-        (second_user_id, first_user_id)
-    };
-    conversations::table
-        .filter(conversations::kind.eq("direct"))
-        .filter(conversations::direct_user_low_id.eq(low_id))
-        .filter(conversations::direct_user_high_id.eq(high_id))
-        .select(Conversation::as_select())
-        .first(conn)
-        .await
-        .optional()
-        .map_err(internal_error)
-}
-
-pub(super) fn conversation_response(
-    conversation: &Conversation,
-    current_user_id: Uuid,
-    role: Option<String>,
-) -> Result<ConversationResponse, (StatusCode, String)> {
-    let kind = ConversationKind::from_db_value(&conversation.kind)
-        .ok_or_else(|| internal_error("invalid conversation kind"))?;
-    let access_policy = match conversation.access_policy.as_deref() {
-        Some(value) => Some(
-            GroupAccessPolicy::from_db_value(value)
-                .ok_or_else(|| internal_error("invalid group access policy"))?,
-        ),
-        None => None,
-    };
-    let other_user_id = match kind {
-        ConversationKind::Group => None,
-        ConversationKind::Direct => match (
-            conversation.direct_user_low_id,
-            conversation.direct_user_high_id,
-        ) {
-            (Some(low_id), Some(high_id)) if low_id == current_user_id => Some(high_id),
-            (Some(low_id), Some(high_id)) if high_id == current_user_id => Some(low_id),
-            _ => {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "Conversation access denied".to_string(),
-                ));
-            }
-        },
-    };
-    Ok(ConversationResponse {
-        id: conversation.id,
-        kind,
-        title: conversation.title.clone(),
-        access_policy,
-        group_code: conversation.group_code.clone(),
-        avatar_url: group_avatar_url(conversation),
-        role,
-        other_user_id,
-        message_count: 0,
-        unread_count: 0,
-        marked_unread: false,
-        created_at: conversation.created_at,
-        updated_at: conversation.updated_at,
-        live_call: None,
-    })
-}
-
-pub(super) fn group_avatar_url(conversation: &Conversation) -> Option<String> {
-    conversation
-        .avatar_key
-        .as_ref()
-        .map(|_| group_avatar_url_with_revision(conversation.id, conversation.updated_at))
-}
-
-fn group_avatar_url_with_revision(group_id: Uuid, updated_at: chrono::DateTime<Utc>) -> String {
-    format!(
-        "/social/conversations/groups/{group_id}/avatar?v={}",
-        updated_at.timestamp_micros()
-    )
-}
-
-#[derive(QueryableByName)]
-struct ConversationMessageCounts {
-    #[diesel(sql_type = SqlUuid)]
-    conversation_id: Uuid,
-    #[diesel(sql_type = BigInt)]
-    message_count: i64,
-    #[diesel(sql_type = BigInt)]
-    unread_count: i64,
-    #[diesel(sql_type = Bool)]
-    marked_unread: bool,
-}
-
-async fn message_counts_for_conversations(
-    conn: &mut diesel_async::AsyncPgConnection,
-    user_id: Uuid,
-    conversation_ids: &[Uuid],
-) -> Result<std::collections::HashMap<Uuid, ConversationMessageCounts>, (StatusCode, String)> {
-    if conversation_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
-
-    let counts: Vec<ConversationMessageCounts> = sql_query(
-        "SELECT messages.conversation_id,
-                COUNT(*)::BIGINT AS message_count,
-                COUNT(*) FILTER (
-                    WHERE messages.sender_id <> $1
-                      AND messages.sequence > COALESCE(reads.last_read_sequence, 0)
-                )::BIGINT AS unread_count,
-                BOOL_OR(COALESCE(reads.marked_unread, FALSE)) AS marked_unread
-         FROM conversation_messages AS messages
-         LEFT JOIN conversation_read_states AS reads
-           ON reads.conversation_id = messages.conversation_id AND reads.user_id = $1
-         WHERE messages.conversation_id = ANY($2)
-         GROUP BY messages.conversation_id",
-    )
-    .bind::<SqlUuid, _>(user_id)
-    .bind::<Array<SqlUuid>, _>(conversation_ids.to_vec())
-    .load(conn)
-    .await
-    .map_err(internal_error)?;
-
-    Ok(counts
-        .into_iter()
-        .map(|count| (count.conversation_id, count))
-        .collect())
 }
 
 pub(super) fn group_policy(
@@ -2451,11 +1734,10 @@ pub(super) fn internal_error(error: impl std::fmt::Display) -> (StatusCode, Stri
 mod tests {
     use super::{
         GroupAccessPolicy, can_delete_group, can_join_group, can_view_group_info,
-        group_avatar_url_with_revision, group_code_from_uuid, normalize_group_code,
-        required_initial_friendship_pairs, validate_group_title, validate_group_update_request,
-        validate_initial_member_ids, validate_password_for_policy,
+        group_code_from_uuid, normalize_group_code, required_initial_friendship_pairs,
+        validate_group_title, validate_group_update_request, validate_initial_member_ids,
+        validate_password_for_policy,
     };
-    use chrono::{Duration, TimeZone, Utc};
     use uuid::Uuid;
 
     #[test]
@@ -2510,24 +1792,6 @@ mod tests {
         assert_eq!(normalize_group_code("  "), None);
         assert_eq!(normalize_group_code(&"a".repeat(81)), None);
         assert_eq!(normalize_group_code("2aIFX0J6L4w7Y9KzQp8Vr-"), None);
-    }
-
-    #[test]
-    fn group_avatar_url_changes_revision_without_changing_route() {
-        let group_id = Uuid::new_v4();
-        let first_update = Utc.timestamp_micros(1_700_000_000_000_000).unwrap();
-        let second_update = first_update + Duration::microseconds(1);
-
-        let first = group_avatar_url_with_revision(group_id, first_update);
-        let second = group_avatar_url_with_revision(group_id, second_update);
-
-        assert_ne!(first, second);
-        assert!(first.starts_with(&format!(
-            "/social/conversations/groups/{group_id}/avatar?v="
-        )));
-        assert!(second.starts_with(&format!(
-            "/social/conversations/groups/{group_id}/avatar?v="
-        )));
     }
 
     #[test]
@@ -2610,28 +1874,6 @@ mod tests {
             .is_err()
         );
         assert!(validate_group_update_request(GroupAccessPolicy::Open, None, true).is_err());
-    }
-
-    #[test]
-    fn passes_a_group_to_the_earliest_admin_then_the_earliest_member() {
-        let at = |minutes: i64| chrono::DateTime::from_timestamp(minutes * 60, 0).unwrap();
-        let (owner, admin, early, late) = (
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        );
-        let members = vec![
-            (owner, "creator".to_string(), at(0)),
-            (late, "member".to_string(), at(9)),
-            (admin, "admin".to_string(), at(5)),
-            (early, "member".to_string(), at(1)),
-        ];
-        assert_eq!(super::group_successor(&members, owner), Some(admin));
-        assert_eq!(super::group_successor(&members[..2], owner), Some(late));
-        let with_early = vec![members[0].clone(), members[1].clone(), members[3].clone()];
-        assert_eq!(super::group_successor(&with_early, owner), Some(early));
-        assert_eq!(super::group_successor(&members[..1], owner), None);
     }
 
     #[test]

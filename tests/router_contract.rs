@@ -450,6 +450,16 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         get("/social/users/not-a-uuid/profile"),
         get("/social/users/not-a-uuid/avatar?size=huge"),
         patch("/social/me/profile", "{"),
+        post("/social/conversations/direct/not-a-uuid", "{}"),
+        post(
+            "/social/conversations/direct/requests/not-a-uuid/respond",
+            "{",
+        ),
+        post("/social/conversations/not-a-uuid/read", "{}"),
+        post("/social/conversations/not-a-uuid/unread", "{}"),
+        delete("/social/conversations/not-a-uuid"),
+        get("/social/conversations/not-a-uuid/shared?kind=music"),
+        get("/social/conversations/not-a-uuid/shared/counts"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -612,6 +622,16 @@ async fn database_failures_return_the_shared_500_body() {
         get("/social/badges"),
         get("/social/notifications"),
         post(format!("/social/notifications/{id}/read"), "{}"),
+        get("/social/conversations"),
+        get("/social/conversations/direct/requests"),
+        post(format!("/social/conversations/direct/{id}"), "{}"),
+        post(
+            format!("/social/conversations/direct/requests/{id}/respond"),
+            r#"{"accept":true}"#,
+        ),
+        post(format!("/social/conversations/{id}/read"), "{}"),
+        post(format!("/social/conversations/{id}/unread"), "{}"),
+        delete(format!("/social/conversations/{id}")),
         get(format!("/social/conversations/{id}/shared?kind=media")),
         get(format!("/social/conversations/{id}/shared/counts")),
         get("/admin/rooms"),

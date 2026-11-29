@@ -23,11 +23,11 @@ use crate::{
     db::DbPool,
     schema::{call_session_members, call_sessions, conversation_members, conversations, users},
     social::{
-        conversations::group_avatar_url,
+        conversations::{models::Conversation, services::group_avatar_url},
         events::services::{AlertCallKind, SocialAlert, SocialResource},
         models::{
             CallSession, CallSessionJoinResponse, CallSessionMember, CallSessionResponse,
-            CallSessionStartResponse, Conversation, IncomingCallSessionResponse, LiveCallResponse,
+            CallSessionStartResponse, IncomingCallSessionResponse, LiveCallResponse,
             NewCallSession, NewCallSessionMember, RespondToCallSessionRequest,
         },
         users::services::user_avatar_url,

@@ -7,7 +7,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
-use chrono::Utc;
 use diesel::{
     deserialize::QueryableByName,
     prelude::*,
@@ -23,20 +22,25 @@ use crate::{
         extractors::extract_user_id,
         permissions::{models::Permission, services::require_permission},
     },
+    common::ApiError,
     schema::{
-        conversation_hidden_states, conversation_members, conversation_message_attachments,
-        conversation_messages, conversation_read_states, conversations, message_reactions, users,
+        conversation_members, conversation_message_attachments, conversation_messages,
+        conversation_read_states, conversations, message_reactions, users,
     },
     social::{
-        conversations::group_avatar_url,
+        conversations::{
+            models::Conversation,
+            services::{
+                authorize_conversation_access, bump_for_new_message, group_avatar_url, mark_read,
+            },
+        },
         events::services::{SocialAlert, SocialResource},
         models::{
-            Conversation, ConversationMessage, ConversationMessageAttachment,
-            ConversationMessageResponse, ConversationMessagesResponse,
-            CreateConversationMessageRequest, ListConversationMessagesQuery,
-            MessageAttachmentResponse, MessageReactionSummary, MessageReplyPreview,
-            NewConversationMessage, NewConversationMessageAttachment, ToggleMessageReactionRequest,
-            VoiceMessageDetails,
+            ConversationMessage, ConversationMessageAttachment, ConversationMessageResponse,
+            ConversationMessagesResponse, CreateConversationMessageRequest,
+            ListConversationMessagesQuery, MessageAttachmentResponse, MessageReactionSummary,
+            MessageReplyPreview, NewConversationMessage, NewConversationMessageAttachment,
+            ToggleMessageReactionRequest, VoiceMessageDetails,
         },
         users::services::user_avatar_url,
     },
@@ -45,7 +49,6 @@ use crate::{
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type CreateApiResult<T> = Result<(StatusCode, Json<T>), (StatusCode, String)>;
-type EmptyResult = Result<StatusCode, (StatusCode, String)>;
 
 const REPLY_PREVIEW_CHARACTERS: usize = 140;
 const MAX_REACTION_BYTES: usize = 32;
@@ -105,6 +108,13 @@ impl From<diesel::result::Error> for MessageError {
     }
 }
 
+impl From<ApiError> for MessageError {
+    fn from(error: ApiError) -> Self {
+        let (status, message) = error.into();
+        Self { status, message }
+    }
+}
+
 pub(crate) async fn create_message(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -142,19 +152,7 @@ pub(crate) async fn create_message(
                 .get_result(conn)
                 .await
                 .map_err(internal_error)?;
-            diesel::update(conversations::table.find(conversation_id))
-                .set(conversations::updated_at.eq(Utc::now()))
-                .execute(conn)
-                .await
-                .map_err(internal_error)?;
-            diesel::delete(
-                conversation_hidden_states::table
-                    .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
-                    .filter(conversation_hidden_states::user_id.ne(user_id)),
-            )
-            .execute(conn)
-            .await
-            .map_err(internal_error)?;
+            bump_for_new_message(conn, conversation_id, user_id).await?;
 
             Ok((message, sender_nickname, recipients))
         })
@@ -268,19 +266,7 @@ pub(crate) async fn create_message_with_attachments(
                     .await
                     .map_err(internal_error)?;
             }
-            diesel::update(conversations::table.find(conversation_id))
-                .set(conversations::updated_at.eq(Utc::now()))
-                .execute(conn)
-                .await
-                .map_err(internal_error)?;
-            diesel::delete(
-                conversation_hidden_states::table
-                    .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
-                    .filter(conversation_hidden_states::user_id.ne(user_id)),
-            )
-            .execute(conn)
-            .await
-            .map_err(internal_error)?;
+            bump_for_new_message(conn, conversation_id, user_id).await?;
 
             Ok((message, sender_nickname, recipients))
         })
@@ -730,7 +716,9 @@ pub(crate) async fn list_messages(
             .first()
             .map(|(message, _)| message.sequence)
             .unwrap_or(0);
-        mark_messages_read(&mut conn, conversation_id, user_id, latest_sequence).await?;
+        mark_read(&mut conn, conversation_id, user_id, latest_sequence)
+            .await
+            .map_err(internal_error)?;
     }
 
     let sequences = messages
@@ -766,138 +754,6 @@ pub(crate) async fn list_messages(
         next_before,
         first_unread_sequence,
     }))
-}
-
-pub(crate) async fn mark_conversation_read(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(conversation_id): Path<Uuid>,
-) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
-    let latest_sequence: Option<i64> = conversation_messages::table
-        .filter(conversation_messages::conversation_id.eq(conversation_id))
-        .select(diesel::dsl::max(conversation_messages::sequence))
-        .first(&mut conn)
-        .await
-        .map_err(internal_error)?;
-    mark_messages_read(
-        &mut conn,
-        conversation_id,
-        user_id,
-        latest_sequence.unwrap_or(0),
-    )
-    .await?;
-    // Other open sessions of the same user refresh their unread badges.
-    state
-        .social_events
-        .publish([user_id], SocialResource::Conversations);
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// Flags a conversation as unread for the current user without changing message read progress.
-/// Opening the conversation clears the flag.
-pub(crate) async fn mark_conversation_unread(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(conversation_id): Path<Uuid>,
-) -> EmptyResult {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
-    sql_query(
-        "INSERT INTO conversation_read_states (conversation_id, user_id, marked_unread)
-         VALUES ($1, $2, TRUE)
-         ON CONFLICT (conversation_id, user_id) DO UPDATE
-         SET marked_unread = TRUE, updated_at = NOW()",
-    )
-    .bind::<SqlUuid, _>(conversation_id)
-    .bind::<SqlUuid, _>(user_id)
-    .execute(&mut conn)
-    .await
-    .map_err(internal_error)?;
-    state
-        .social_events
-        .publish([user_id], SocialResource::Conversations);
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn mark_messages_read(
-    conn: &mut diesel_async::AsyncPgConnection,
-    conversation_id: Uuid,
-    user_id: Uuid,
-    latest_sequence: i64,
-) -> Result<(), (StatusCode, String)> {
-    sql_query(
-        "INSERT INTO conversation_read_states (conversation_id, user_id, last_read_sequence)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (conversation_id, user_id) DO UPDATE
-         SET last_read_sequence = GREATEST(
-                 conversation_read_states.last_read_sequence,
-                 EXCLUDED.last_read_sequence
-             ),
-             marked_unread = FALSE,
-             updated_at = NOW()",
-    )
-    .bind::<SqlUuid, _>(conversation_id)
-    .bind::<SqlUuid, _>(user_id)
-    .bind::<BigInt, _>(latest_sequence)
-    .execute(conn)
-    .await
-    .map_err(internal_error)?;
-    Ok(())
-}
-
-pub(crate) async fn authorize_conversation_access(
-    conn: &mut diesel_async::AsyncPgConnection,
-    conversation_id: Uuid,
-    user_id: Uuid,
-) -> Result<(), (StatusCode, String)> {
-    let conversation: Conversation = conversations::table
-        .find(conversation_id)
-        .select(Conversation::as_select())
-        .first(conn)
-        .await
-        .map_err(|error| match error {
-            diesel::result::Error::NotFound => {
-                (StatusCode::NOT_FOUND, "Conversation not found".to_string())
-            }
-            _ => internal_error(error),
-        })?;
-
-    match conversation.kind.as_str() {
-        "group" => {
-            let is_member = conversation_members::table
-                .filter(conversation_members::conversation_id.eq(conversation_id))
-                .filter(conversation_members::user_id.eq(user_id))
-                .select(conversation_members::user_id)
-                .first::<Uuid>(conn)
-                .await
-                .optional()
-                .map_err(internal_error)?
-                .is_some();
-            if is_member {
-                Ok(())
-            } else {
-                Err((
-                    StatusCode::FORBIDDEN,
-                    "Conversation access denied".to_string(),
-                ))
-            }
-        }
-        "direct"
-            if conversation.direct_user_low_id == Some(user_id)
-                || conversation.direct_user_high_id == Some(user_id) =>
-        {
-            Ok(())
-        }
-        "direct" => Err((
-            StatusCode::FORBIDDEN,
-            "Conversation access denied".to_string(),
-        )),
-        _ => Err(internal_error("invalid conversation kind")),
-    }
 }
 
 fn message_response(
