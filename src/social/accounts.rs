@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::DELETED_USER_ID,
+    auth::models::DELETED_USER_ID,
     schema::{
         call_session_members, call_sessions, conversation_members,
         conversation_message_attachments, conversation_messages, conversations, friendships,

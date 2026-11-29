@@ -1,48 +1,41 @@
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
-use axum::{
-    Json,
-    extract::State,
-    http::{StatusCode, header},
-};
+use axum::{Json, extract::State, http::StatusCode};
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
-use crate::AppState;
-use crate::auth::{
-    jwt::JwtConfig,
-    models::{
-        AuthResponse, LoginRequest, NewRefreshToken, NewUser, RefreshRequest, RegisterRequest,
-        TokenResponse, User, UserResponse,
+use super::{
+    CurrentUser, JwtConfig,
+    models::{NewRefreshToken, NewUser, User},
+    permissions::{
+        models::Permission,
+        services::{has_permission, require_permission},
     },
-    permissions::{Permission, has_permission, require_permission},
+    serializers::{
+        AuthResponse, LoginRequest, RefreshRequest, RegisterRequest, TokenResponse, UserResponse,
+    },
 };
-use crate::schema::{refresh_tokens, users};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
+use crate::{
+    AppState,
+    common::{ApiError, ApiResult},
+    schema::{refresh_tokens, users},
+};
 
 // POST /auth/register
-pub async fn register(
+pub(super) async fn register(
     State(state): State<AppState>,
     Json(req): Json<RegisterRequest>,
-) -> ApiResult<AuthResponse> {
-    let nickname = normalize_nickname(&req.nickname).ok_or((
-        StatusCode::BAD_REQUEST,
-        "Nickname must be 3 to 50 lowercase letters, numbers, or underscores".to_string(),
-    ))?;
-    let mut conn = state
-        .pool
-        .get()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+) -> ApiResult<Json<AuthResponse>> {
+    let nickname = normalize_nickname(&req.nickname).ok_or_else(|| {
+        ApiError::bad_request("Nickname must be 3 to 50 lowercase letters, numbers, or underscores")
+    })?;
+    let mut conn = state.pool.get().await?;
 
-    // Hash password with Argon2
     let password_hash = Argon2::default()
         .hash_password(req.password.as_bytes())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(ApiError::internal)?
         .to_string();
 
-    // Insert user
     let new_user = NewUser {
         email: req.email.clone(),
         name: req.name,
@@ -56,18 +49,14 @@ pub async fn register(
         .returning(User::as_returning())
         .get_result(&mut conn)
         .await
-        .map_err(|e| match e {
+        .map_err(|error| match error {
             diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::UniqueViolation,
                 _,
-            ) => (
-                StatusCode::CONFLICT,
-                "Email or nickname already exists".to_string(),
-            ),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            ) => ApiError::new(StatusCode::CONFLICT, "Email or nickname already exists"),
+            error => error.into(),
         })?;
 
-    // Create tokens
     let (access_token, refresh_token) = create_tokens(&state.jwt, &user, &mut conn).await?;
 
     Ok(Json(AuthResponse {
@@ -87,35 +76,27 @@ fn normalize_nickname(value: &str) -> Option<String> {
 }
 
 // POST /auth/login
-pub async fn login(
+pub(super) async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
-) -> ApiResult<AuthResponse> {
-    let mut conn = state
-        .pool
-        .get()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+) -> ApiResult<Json<AuthResponse>> {
+    let mut conn = state.pool.get().await?;
 
-    // Find user by email
+    // Any lookup failure reads as wrong credentials, so the response does not reveal which emails exist.
     let user: User = users::table
         .filter(users::email.eq(&req.email))
         .select(User::as_select())
         .first(&mut conn)
         .await
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid credentials".to_string()))?;
+        .map_err(|_| ApiError::unauthorized("Invalid credentials"))?;
 
-    // Verify password
-    let parsed_hash = PasswordHash::new(&user.password_hash)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
+    let parsed_hash = PasswordHash::new(&user.password_hash).map_err(ApiError::internal)?;
     Argon2::default()
         .verify_password(req.password.as_bytes(), &parsed_hash)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid credentials".to_string()))?;
+        .map_err(|_| ApiError::unauthorized("Invalid credentials"))?;
 
     require_permission(&mut conn, user.id, Permission::AppLogin).await?;
 
-    // Create tokens
     let (access_token, refresh_token) = create_tokens(&state.jwt, &user, &mut conn).await?;
 
     Ok(Json(AuthResponse {
@@ -126,19 +107,14 @@ pub async fn login(
 }
 
 // POST /auth/refresh
-pub async fn refresh(
+pub(super) async fn refresh(
     State(state): State<AppState>,
     Json(req): Json<RefreshRequest>,
-) -> ApiResult<TokenResponse> {
-    let mut conn = state
-        .pool
-        .get()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+) -> ApiResult<Json<TokenResponse>> {
+    let mut conn = state.pool.get().await?;
 
     let token_hash = JwtConfig::hash_refresh_token(&req.refresh_token);
 
-    // Find and validate refresh token
     let (token_id, user_id, expires_at): (uuid::Uuid, uuid::Uuid, chrono::NaiveDateTime) =
         refresh_tokens::table
             .filter(refresh_tokens::token_hash.eq(&token_hash))
@@ -149,145 +125,88 @@ pub async fn refresh(
             ))
             .first(&mut conn)
             .await
-            .map_err(|_| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    "Invalid refresh token".to_string(),
-                )
-            })?;
+            .map_err(|_| ApiError::unauthorized("Invalid refresh token"))?;
 
-    // Check expiration
     if expires_at < Utc::now().naive_utc() {
-        // Delete expired token
         diesel::delete(refresh_tokens::table.filter(refresh_tokens::id.eq(token_id)))
             .execute(&mut conn)
             .await
             .ok();
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Refresh token expired".to_string(),
-        ));
+        return Err(ApiError::unauthorized("Refresh token expired"));
     }
 
     // A role that loses app.login ends every session at its next refresh.
-    let can_login = has_permission(&mut conn, user_id, Permission::AppLogin)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if !can_login {
+    if !has_permission(&mut conn, user_id, Permission::AppLogin).await? {
         diesel::delete(refresh_tokens::table.filter(refresh_tokens::user_id.eq(user_id)))
             .execute(&mut conn)
             .await
             .ok();
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "This account is suspended".to_string(),
-        ));
+        return Err(ApiError::unauthorized("This account is suspended"));
     }
 
-    // Create new access token
     let access_token = state
         .jwt
         .create_access_token(user_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
 
     Ok(Json(TokenResponse { access_token }))
 }
 
 // POST /auth/logout
-pub async fn logout(
+pub(super) async fn logout(
     State(state): State<AppState>,
     Json(req): Json<RefreshRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let mut conn = state
-        .pool
-        .get()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+) -> ApiResult<StatusCode> {
+    let mut conn = state.pool.get().await?;
 
     let token_hash = JwtConfig::hash_refresh_token(&req.refresh_token);
 
-    // Delete refresh token (invalidates the session)
+    // Deleting the refresh token ends the session.
     diesel::delete(refresh_tokens::table.filter(refresh_tokens::token_hash.eq(&token_hash)))
         .execute(&mut conn)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
 
-// GET /auth/me - requires Authorization header
-pub async fn me(
+// GET /auth/me
+pub(super) async fn me(
     State(state): State<AppState>,
-    headers: header::HeaderMap,
-) -> ApiResult<UserResponse> {
-    let user_id = extract_user_id(&state.jwt, &headers)?;
-
-    let mut conn = state
-        .pool
-        .get()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    user: CurrentUser,
+) -> ApiResult<Json<UserResponse>> {
+    let mut conn = state.pool.get().await?;
 
     let user: User = users::table
-        .filter(users::id.eq(user_id))
+        .find(user.id())
         .select(User::as_select())
         .first(&mut conn)
         .await
-        .map_err(|_| (StatusCode::NOT_FOUND, "User not found".to_string()))?;
+        .map_err(|_| ApiError::not_found("User not found"))?;
 
     Ok(Json(user.into()))
 }
 
-// Helper: create both tokens and store refresh token in DB
+/// Creates an access token and a refresh token, and stores the refresh token's hash.
 async fn create_tokens(
     jwt: &JwtConfig,
     user: &User,
-    conn: &mut diesel_async::AsyncPgConnection,
-) -> Result<(String, String), (StatusCode, String)> {
+    conn: &mut AsyncPgConnection,
+) -> ApiResult<(String, String)> {
     let access_token = jwt
         .create_access_token(user.id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
 
     let refresh_token = JwtConfig::create_refresh_token();
-    let token_hash = JwtConfig::hash_refresh_token(&refresh_token);
-
     let new_refresh_token = NewRefreshToken {
         user_id: user.id,
-        token_hash,
+        token_hash: JwtConfig::hash_refresh_token(&refresh_token),
         expires_at: jwt.refresh_token_expires_at(),
     };
 
     diesel::insert_into(refresh_tokens::table)
         .values(&new_refresh_token)
         .execute(conn)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await?;
 
     Ok((access_token, refresh_token))
-}
-
-// Helper: extract user ID from Authorization header
-pub(crate) fn extract_user_id(
-    jwt: &JwtConfig,
-    headers: &header::HeaderMap,
-) -> Result<uuid::Uuid, (StatusCode, String)> {
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .ok_or((
-            StatusCode::UNAUTHORIZED,
-            "Missing authorization header".to_string(),
-        ))?;
-
-    let token = auth_header.strip_prefix("Bearer ").ok_or((
-        StatusCode::UNAUTHORIZED,
-        "Invalid authorization format".to_string(),
-    ))?;
-
-    jwt.validate_access_token(token).map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            "Invalid or expired token".to_string(),
-        )
-    })
 }

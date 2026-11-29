@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::extract_user_id,
+    auth::extractors::extract_user_id,
     schema::{conversations, group_invitations, users},
     social::{
         SocialResource,

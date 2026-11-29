@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::extract_user_id,
+    auth::extractors::extract_user_id,
     db::DbPool,
     schema::{call_session_members, call_sessions, conversation_members, conversations, users},
     social::{

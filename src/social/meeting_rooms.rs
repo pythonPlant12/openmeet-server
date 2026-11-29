@@ -10,7 +10,7 @@ use std::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use chrono::Utc;
@@ -27,7 +27,12 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::{DELETED_USER_ID, Permission, extract_user_id, require_permission},
+    auth::{
+        CurrentUser,
+        extractors::extract_user_id,
+        models::DELETED_USER_ID,
+        permissions::{models::Permission, services::require_permission},
+    },
     db::DbPool,
     schema::{
         meeting_participants, meeting_room_invitations, meeting_rooms, meeting_sessions, users,
@@ -294,10 +299,10 @@ async fn create_meeting_room(
 /// Access check before joining. It works without a session, so guests learn whether they need a password.
 async fn get_meeting_room(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
     Path(room_id): Path<String>,
 ) -> ApiResult<MeetingRoomAccessResponse> {
-    let user_id = optional_user_id(&state, &headers)?;
+    let user_id = user.map(|user| user.id());
     validate_room_id(&room_id)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     access_response(&mut conn, &room_id, user_id)
@@ -307,11 +312,11 @@ async fn get_meeting_room(
 
 async fn check_meeting_room_password(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    user: Option<CurrentUser>,
     Path(room_id): Path<String>,
     Json(request): Json<PasswordRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let user_id = optional_user_id(&state, &headers)?;
+    let user_id = user.map(|user| user.id());
     validate_room_id(&room_id)?;
     match admit_to_meeting_room(&state.pool, &room_id, user_id, Some(&request.password))
         .await
@@ -730,18 +735,6 @@ async fn validated_password_hash(
             "Only password meetings may include a password".to_string(),
         )),
     }
-}
-
-/// The signed-in user when a token is sent; no token means a guest. An invalid token is still an error,
-/// so clients refresh it rather than being treated as guests.
-fn optional_user_id(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<Option<Uuid>, (StatusCode, String)> {
-    if headers.get(header::AUTHORIZATION).is_none() {
-        return Ok(None);
-    }
-    extract_user_id(&state.jwt, headers).map(Some)
 }
 
 fn validate_room_id(room_id: &str) -> Result<(), (StatusCode, String)> {

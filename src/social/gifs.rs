@@ -17,7 +17,7 @@ use reqwest::redirect;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::{AppState, auth::extract_user_id};
+use crate::{AppState, auth::extractors::extract_user_id};
 
 const SEARCH_URL: &str = "https://api.giphy.com/v1/gifs/search";
 const MEDIA_URL: &str = "https://media.giphy.com/media";

@@ -5,8 +5,6 @@ use axum::{
     },
     response::Response,
 };
-use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
 use futures_util::{SinkExt, StreamExt};
 use metrics::{counter, gauge};
 use std::{
@@ -19,8 +17,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::models::User;
-use crate::schema::users;
+use crate::auth::services::{TokenRejection, authenticate};
 use crate::sfu::{
     participant::{Participant, ParticipantConnection},
     peer_connection::{PeerConnectionConfig, SfuPeerConnection},
@@ -309,25 +306,16 @@ async fn authenticate_session(
         });
     };
 
-    let user_id = state
-        .jwt
-        .validate_access_token(access_token)
-        .map_err(|_| "Invalid or expired access token".to_string())?;
-    let mut conn = state
-        .pool
-        .get()
+    let (current_user, user) = authenticate(&state.jwt, &state.pool, access_token)
         .await
-        .map_err(|_| "Unable to verify session".to_string())?;
-    let user = users::table
-        .filter(users::id.eq(user_id))
-        .select(User::as_select())
-        .first::<User>(&mut conn)
-        .await
-        .map_err(|_| "Invalid or expired access token".to_string())?;
+        .map_err(|rejection| match rejection {
+            TokenRejection::Invalid => "Invalid or expired access token".to_string(),
+            TokenRejection::Unverifiable => "Unable to verify session".to_string(),
+        })?;
 
     Ok(SessionIdentity {
         decided: true,
-        user_id: Some(user.id),
+        user_id: Some(current_user.id()),
         display_name: Some(user.name),
     })
 }

@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::{DELETED_USER_ID, extract_user_id},
+    auth::{extractors::extract_user_id, models::DELETED_USER_ID},
     schema::{
         call_session_members, call_sessions, conversation_hidden_states, conversation_members,
         conversation_message_attachments, conversation_messages, conversations,

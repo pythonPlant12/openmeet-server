@@ -11,7 +11,8 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    AppState, auth::extract_user_id, common::ApiResult, social::call_sessions::missed_call_sql,
+    AppState, auth::extractors::extract_user_id, common::ApiResult,
+    social::call_sessions::missed_call_sql,
 };
 
 #[derive(Debug, Serialize, QueryableByName, PartialEq, Eq)]

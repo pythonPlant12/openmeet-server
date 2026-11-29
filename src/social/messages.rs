@@ -19,7 +19,10 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::{Permission, extract_user_id, require_permission},
+    auth::{
+        extractors::extract_user_id,
+        permissions::{models::Permission, services::require_permission},
+    },
     schema::{
         conversation_hidden_states, conversation_members, conversation_message_attachments,
         conversation_messages, conversation_read_states, conversations, message_reactions, users,

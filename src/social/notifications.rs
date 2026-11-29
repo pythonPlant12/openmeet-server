@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::extract_user_id,
+    auth::extractors::extract_user_id,
     common::ApiResult,
     schema::{notifications, users},
     social::models::{NewNotification, Notification, NotificationResponse},

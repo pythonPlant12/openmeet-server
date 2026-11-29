@@ -14,7 +14,7 @@ use axum::{Router, routing::get};
 use metrics_exporter_prometheus::PrometheusHandle;
 
 use admin::admin_routes;
-use auth::{JwtConfig, auth_routes};
+use auth::JwtConfig;
 use common::http::{cors_layer, with_request_tracing};
 use db::DbPool;
 use sfu::repository::RoomRepository;
@@ -46,7 +46,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ws", get(websocket_handler))
         .route("/metrics", get(metrics_handler))
         .nest("/admin", admin_routes())
-        .nest("/auth", auth_routes())
+        .nest("/auth", auth::routes())
         .nest("/social", social_routes())
         .layer(cors_layer());
 

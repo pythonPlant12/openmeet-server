@@ -1,19 +1,27 @@
+//! The roles admin API: list the permission catalog, and create, edit, and delete roles. Every route
+//! needs `admin.access`, and changes need `admin.roles.manage`.
+
 use std::collections::{BTreeSet, HashMap};
 
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
+    routing::{get, patch},
 };
 use chrono::{DateTime, Utc};
 use diesel::{dsl::count_star, prelude::*};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
-use serde::{Deserialize, Serialize};
 
-use super::{ApiResult, authorize, forbidden_message, internal_error};
+use super::{
+    models::Permission,
+    serializers::{CreateRoleRequest, PermissionResponse, RoleResponse, UpdateRoleRequest},
+    services::role_permission_keys,
+};
 use crate::{
     AppState,
-    auth::{DELETED_USER_ID, Permission},
+    auth::{AdminUser, models::DELETED_USER_ID},
+    common::{ApiError, ApiResult},
     schema::{permissions, role_permissions, roles, users},
 };
 
@@ -21,53 +29,23 @@ use crate::{
 const ADMIN_ROLE: &str = "admin";
 const MAX_DESCRIPTION_LENGTH: usize = 255;
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct PermissionResponse {
-    key: String,
-    description: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct RoleResponse {
-    name: String,
-    description: String,
-    is_system: bool,
-    /// The admin role's permissions cannot change.
-    is_locked: bool,
-    permissions: Vec<String>,
-    user_count: i64,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct CreateRoleRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    permissions: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct UpdateRoleRequest {
-    description: Option<String>,
-    permissions: Option<Vec<String>>,
+pub(crate) fn admin_routes() -> Router<AppState> {
+    Router::new()
+        .route("/permissions", get(list_permissions))
+        .route("/roles", get(list_roles).post(create_role))
+        .route("/roles/{name}", patch(update_role).delete(delete_role))
 }
 
 // GET /admin/permissions
-pub(super) async fn list_permissions(
+async fn list_permissions(
     State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Vec<PermissionResponse>> {
-    let (_, mut conn) = authorize(&state, &headers, None).await?;
+    _admin: AdminUser,
+) -> ApiResult<Json<Vec<PermissionResponse>>> {
+    let mut conn = state.pool.get().await?;
     let rows: Vec<(String, String)> = permissions::table
         .select((permissions::key, permissions::description))
         .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     let mut descriptions: HashMap<String, String> = rows.into_iter().collect();
 
     // Keep the catalog order from the code: app permissions first, then admin permissions.
@@ -87,27 +65,26 @@ pub(super) async fn list_permissions(
 }
 
 // GET /admin/roles
-pub(super) async fn list_roles(
+async fn list_roles(
     State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Vec<RoleResponse>> {
-    let (_, mut conn) = authorize(&state, &headers, None).await?;
+    _admin: AdminUser,
+) -> ApiResult<Json<Vec<RoleResponse>>> {
+    let mut conn = state.pool.get().await?;
     load_roles(&mut conn, None).await.map(Json)
 }
 
 // POST /admin/roles
-pub(super) async fn create_role(
+async fn create_role(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admin: AdminUser,
     Json(request): Json<CreateRoleRequest>,
-) -> Result<(StatusCode, Json<RoleResponse>), (StatusCode, String)> {
-    let (admin, mut conn) = authorize(&state, &headers, Some(Permission::AdminRolesManage)).await?;
+) -> ApiResult<(StatusCode, Json<RoleResponse>)> {
+    admin.require(Permission::AdminRolesManage)?;
+    let mut conn = state.pool.get().await?;
     let name = validate_role_name(&request.name)?;
     let description = validate_description(&request.description)?;
     let permissions = validate_permissions(&request.permissions)?;
-    if !admin.holds_all(&permissions) {
-        return Err((StatusCode::FORBIDDEN, forbidden_message().to_string()));
-    }
+    admin.require_all(&permissions)?;
 
     let role_name = name.clone();
     conn.transaction(async move |conn| {
@@ -125,26 +102,24 @@ pub(super) async fn create_role(
         diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
             _,
-        ) => (
-            StatusCode::CONFLICT,
-            "A role with this name already exists".to_string(),
-        ),
-        error => internal_error(error),
+        ) => ApiError::new(StatusCode::CONFLICT, "A role with this name already exists"),
+        error => error.into(),
     })?;
-    tracing::info!(admin_id = %admin.id, role = %name, "Admin created role");
+    tracing::info!(admin_id = %admin.id(), role = %name, "Admin created role");
 
     let role = load_role(&mut conn, &name).await?;
     Ok((StatusCode::CREATED, Json(role)))
 }
 
 // PATCH /admin/roles/{name}
-pub(super) async fn update_role(
+async fn update_role(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admin: AdminUser,
     Path(name): Path<String>,
     Json(request): Json<UpdateRoleRequest>,
-) -> ApiResult<RoleResponse> {
-    let (admin, mut conn) = authorize(&state, &headers, Some(Permission::AdminRolesManage)).await?;
+) -> ApiResult<Json<RoleResponse>> {
+    admin.require(Permission::AdminRolesManage)?;
+    let mut conn = state.pool.get().await?;
     ensure_role_exists(&mut conn, &name).await?;
     let description = request
         .description
@@ -159,24 +134,19 @@ pub(super) async fn update_role(
 
     if let Some(permissions) = &permissions {
         if name == ADMIN_ROLE {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "The admin role always has every permission".to_string(),
+            return Err(ApiError::bad_request(
+                "The admin role always has every permission",
             ));
         }
         // Editing your own role could remove your own access to the panel.
-        if name == admin.role {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "You cannot change the permissions of your own role".to_string(),
+        if name == admin.role() {
+            return Err(ApiError::bad_request(
+                "You cannot change the permissions of your own role",
             ));
         }
-        let current = super::role_permission_keys(&mut conn, &name)
-            .await
-            .map_err(internal_error)?;
-        if !admin.holds_all(permissions) || !admin.holds_all(&current) {
-            return Err((StatusCode::FORBIDDEN, forbidden_message().to_string()));
-        }
+        let current = role_permission_keys(&mut conn, &name).await?;
+        admin.require_all(permissions)?;
+        admin.require_all(&current)?;
     }
 
     let role_name = name.clone();
@@ -196,49 +166,40 @@ pub(super) async fn update_role(
             .await
             .map(|_| ())
     })
-    .await
-    .map_err(internal_error)?;
-    tracing::info!(admin_id = %admin.id, role = %name, "Admin updated role");
+    .await?;
+    tracing::info!(admin_id = %admin.id(), role = %name, "Admin updated role");
 
     load_role(&mut conn, &name).await.map(Json)
 }
 
 // DELETE /admin/roles/{name}
-pub(super) async fn delete_role(
+async fn delete_role(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admin: AdminUser,
     Path(name): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let (admin, mut conn) = authorize(&state, &headers, Some(Permission::AdminRolesManage)).await?;
+) -> ApiResult<StatusCode> {
+    admin.require(Permission::AdminRolesManage)?;
+    let mut conn = state.pool.get().await?;
     let is_system: bool = roles::table
         .find(&name)
         .select(roles::is_system)
         .first(&mut conn)
         .await
-        .optional()
-        .map_err(internal_error)?
-        .ok_or(role_not_found())?;
+        .optional()?
+        .ok_or_else(role_not_found)?;
     if is_system {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "System roles cannot be deleted".to_string(),
-        ));
+        return Err(ApiError::bad_request("System roles cannot be deleted"));
     }
-    let current = super::role_permission_keys(&mut conn, &name)
-        .await
-        .map_err(internal_error)?;
-    if !admin.holds_all(&current) {
-        return Err((StatusCode::FORBIDDEN, forbidden_message().to_string()));
-    }
+    let current = role_permission_keys(&mut conn, &name).await?;
+    admin.require_all(&current)?;
 
     let assigned: i64 = users::table
         .filter(users::role.eq(&name))
         .select(count_star())
         .get_result(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     if assigned > 0 {
-        return Err((
+        return Err(ApiError::new(
             StatusCode::CONFLICT,
             format!("Move the {assigned} users with this role to another role first"),
         ));
@@ -252,13 +213,10 @@ pub(super) async fn delete_role(
             diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::ForeignKeyViolation,
                 _,
-            ) => (
-                StatusCode::CONFLICT,
-                "Users still have this role".to_string(),
-            ),
-            error => internal_error(error),
+            ) => ApiError::new(StatusCode::CONFLICT, "Users still have this role"),
+            error => error.into(),
         })?;
-    tracing::info!(admin_id = %admin.id, role = %name, "Admin deleted role");
+    tracing::info!(admin_id = %admin.id(), role = %name, "Admin deleted role");
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -289,14 +247,10 @@ async fn replace_permissions(
     Ok(())
 }
 
-async fn ensure_role_exists(
-    conn: &mut AsyncPgConnection,
-    name: &str,
-) -> Result<(), (StatusCode, String)> {
+async fn ensure_role_exists(conn: &mut AsyncPgConnection, name: &str) -> ApiResult<()> {
     let exists: bool = diesel::select(diesel::dsl::exists(roles::table.find(name)))
         .get_result(conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     if exists {
         Ok(())
     } else {
@@ -304,20 +258,17 @@ async fn ensure_role_exists(
     }
 }
 
-async fn load_role(
-    conn: &mut AsyncPgConnection,
-    name: &str,
-) -> Result<RoleResponse, (StatusCode, String)> {
+async fn load_role(conn: &mut AsyncPgConnection, name: &str) -> ApiResult<RoleResponse> {
     load_roles(conn, Some(name))
         .await?
         .pop()
-        .ok_or(role_not_found())
+        .ok_or_else(role_not_found)
 }
 
 async fn load_roles(
     conn: &mut AsyncPgConnection,
     only: Option<&str>,
-) -> Result<Vec<RoleResponse>, (StatusCode, String)> {
+) -> ApiResult<Vec<RoleResponse>> {
     let mut statement = roles::table
         .select((
             roles::name,
@@ -332,7 +283,7 @@ async fn load_roles(
         statement = statement.filter(roles::name.eq(name));
     }
     let rows: Vec<(String, String, bool, DateTime<Utc>, DateTime<Utc>)> =
-        statement.load(conn).await.map_err(internal_error)?;
+        statement.load(conn).await?;
     let names: Vec<&String> = rows.iter().map(|(name, ..)| name).collect();
 
     let mut permissions: HashMap<String, Vec<String>> = HashMap::new();
@@ -344,8 +295,7 @@ async fn load_roles(
         ))
         .order(role_permissions::permission_key.asc())
         .load(conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     for (role, key) in permission_rows {
         permissions.entry(role).or_default().push(key);
     }
@@ -355,8 +305,7 @@ async fn load_roles(
         .group_by(users::role)
         .select((users::role, count_star()))
         .load::<(String, i64)>(conn)
-        .await
-        .map_err(internal_error)?
+        .await?
         .into_iter()
         .collect();
 
@@ -377,7 +326,7 @@ async fn load_roles(
         .collect())
 }
 
-fn validate_role_name(name: &str) -> Result<String, (StatusCode, String)> {
+fn validate_role_name(name: &str) -> ApiResult<String> {
     let name = name.trim().to_lowercase();
     let mut characters = name.chars();
     let valid = (2..=50).contains(&name.len())
@@ -393,40 +342,34 @@ fn validate_role_name(name: &str) -> Result<String, (StatusCode, String)> {
     if valid {
         Ok(name)
     } else {
-        Err((
-            StatusCode::BAD_REQUEST,
-            "Role names are 2 to 50 lowercase letters, numbers, hyphens, or underscores and start with a letter"
-                .to_string(),
+        Err(ApiError::bad_request(
+            "Role names are 2 to 50 lowercase letters, numbers, hyphens, or underscores and start with a letter",
         ))
     }
 }
 
-fn validate_description(description: &str) -> Result<String, (StatusCode, String)> {
+fn validate_description(description: &str) -> ApiResult<String> {
     let description = description.trim();
     if description.chars().count() > MAX_DESCRIPTION_LENGTH {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("Descriptions are at most {MAX_DESCRIPTION_LENGTH} characters"),
-        ));
+        return Err(ApiError::bad_request(format!(
+            "Descriptions are at most {MAX_DESCRIPTION_LENGTH} characters"
+        )));
     }
     Ok(description.to_string())
 }
 
-fn validate_permissions(keys: &[String]) -> Result<BTreeSet<String>, (StatusCode, String)> {
+fn validate_permissions(keys: &[String]) -> ApiResult<BTreeSet<String>> {
     keys.iter()
         .map(|key| {
             Permission::from_key(key)
                 .map(|permission| permission.key().to_string())
-                .ok_or((
-                    StatusCode::BAD_REQUEST,
-                    format!("Unknown permission: {key}"),
-                ))
+                .ok_or_else(|| ApiError::bad_request(format!("Unknown permission: {key}")))
         })
         .collect()
 }
 
-fn role_not_found() -> (StatusCode, String) {
-    (StatusCode::NOT_FOUND, "Role not found".to_string())
+fn role_not_found() -> ApiError {
+    ApiError::not_found("Role not found")
 }
 
 #[cfg(test)]

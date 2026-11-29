@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
 };
 use chrono::{DateTime, NaiveDateTime, Utc};
 use diesel::{dsl::count_star, prelude::*};
@@ -9,10 +9,14 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{ApiResult, authorize, forbidden_message, internal_error, role_permission_keys};
+use super::{ApiResult, internal_error};
 use crate::{
     AppState,
-    auth::{DELETED_USER_ID, Permission},
+    auth::{
+        self,
+        models::DELETED_USER_ID,
+        permissions::{models::Permission, services::role_permission_keys},
+    },
     schema::{refresh_tokens, roles, user_presence, users},
     social::delete_account,
 };
@@ -98,10 +102,10 @@ macro_rules! admin_user_columns {
 // GET /admin/users
 pub(super) async fn list_users(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _admin: auth::AdminUser,
     Query(query): Query<UsersQuery>,
 ) -> ApiResult<UsersPage> {
-    let (_, mut conn) = authorize(&state, &headers, None).await?;
+    let mut conn = state.pool.get().await.map_err(internal_error)?;
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query
         .page_size
@@ -170,12 +174,13 @@ pub(super) struct UpdateUserRequest {
 // PATCH /admin/users/{id}
 pub(super) async fn update_user(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admin: auth::AdminUser,
     Path(user_id): Path<Uuid>,
     Json(request): Json<UpdateUserRequest>,
 ) -> ApiResult<AdminUser> {
-    let (admin, mut conn) = authorize(&state, &headers, Some(Permission::AdminUsersManage)).await?;
-    if admin.id == user_id {
+    admin.require(Permission::AdminUsersManage)?;
+    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    if admin.id() == user_id {
         return Err((
             StatusCode::BAD_REQUEST,
             "You cannot change your own role".to_string(),
@@ -200,9 +205,8 @@ pub(super) async fn update_user(
     let new_permissions = role_permission_keys(&mut conn, &request.role)
         .await
         .map_err(internal_error)?;
-    if !admin.holds_all(&current_permissions) || !admin.holds_all(&new_permissions) {
-        return Err((StatusCode::FORBIDDEN, forbidden_message().to_string()));
-    }
+    admin.require_all(&current_permissions)?;
+    admin.require_all(&new_permissions)?;
 
     diesel::update(users::table.find(user_id))
         .set((
@@ -218,7 +222,7 @@ pub(super) async fn update_user(
     {
         end_sessions(&mut conn, user_id).await?;
     }
-    tracing::info!(admin_id = %admin.id, %user_id, role = %request.role, "Admin changed user role");
+    tracing::info!(admin_id = %admin.id(), %user_id, role = %request.role, "Admin changed user role");
 
     load_user(&mut conn, user_id).await.map(Json)
 }
@@ -226,11 +230,12 @@ pub(super) async fn update_user(
 // DELETE /admin/users/{id}
 pub(super) async fn delete_user(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    admin: auth::AdminUser,
     Path(user_id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let (admin, mut conn) = authorize(&state, &headers, Some(Permission::AdminUsersDelete)).await?;
-    if admin.id == user_id {
+    admin.require(Permission::AdminUsersDelete)?;
+    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    if admin.id() == user_id {
         return Err((
             StatusCode::BAD_REQUEST,
             "You cannot delete your own account".to_string(),
@@ -242,13 +247,11 @@ pub(super) async fn delete_user(
     let permissions = role_permission_keys(&mut conn, &role)
         .await
         .map_err(internal_error)?;
-    if !admin.holds_all(&permissions) {
-        return Err((StatusCode::FORBIDDEN, forbidden_message().to_string()));
-    }
+    admin.require_all(&permissions)?;
     drop(conn);
 
     delete_account(&state, user_id).await?;
-    tracing::info!(admin_id = %admin.id, %user_id, "Admin deleted user account");
+    tracing::info!(admin_id = %admin.id(), %user_id, "Admin deleted user account");
     Ok(StatusCode::NO_CONTENT)
 }
 

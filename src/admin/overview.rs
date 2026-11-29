@@ -1,13 +1,13 @@
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{Json, extract::State};
 use chrono::{Duration, Utc};
 use diesel::{dsl::count_star, prelude::*};
 use diesel_async::RunQueryDsl;
 use serde::Serialize;
 
-use super::{ApiResult, authorize, internal_error};
+use super::{ApiResult, internal_error};
 use crate::{
     AppState,
-    auth::DELETED_USER_ID,
+    auth::{self, models::DELETED_USER_ID},
     schema::{conversation_messages, meeting_participants, meeting_sessions, user_presence, users},
     social::ONLINE_WINDOW_SECONDS,
 };
@@ -35,9 +35,9 @@ pub(super) struct RoleCount {
 // GET /admin/overview
 pub(super) async fn get_overview(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _admin: auth::AdminUser,
 ) -> ApiResult<OverviewResponse> {
-    let (_, mut conn) = authorize(&state, &headers, None).await?;
+    let mut conn = state.pool.get().await.map_err(internal_error)?;
     let now = Utc::now();
     let day_ago = now - Duration::hours(24);
 

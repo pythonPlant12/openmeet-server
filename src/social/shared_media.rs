@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::extract_user_id,
+    auth::extractors::extract_user_id,
     common::{ApiError, ApiResult},
     schema::{conversation_message_attachments as attachments, conversation_messages as messages},
     social::{

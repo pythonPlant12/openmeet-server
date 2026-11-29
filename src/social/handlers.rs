@@ -15,7 +15,10 @@ use uuid::Uuid;
 
 use crate::{
     AppState,
-    auth::{DELETED_USER_ID, extract_user_id, models::User},
+    auth::{
+        extractors::extract_user_id,
+        models::{DELETED_USER_ID, User},
+    },
     schema::{friendships, notifications, user_presence, users},
     social::{
         SocialResource,

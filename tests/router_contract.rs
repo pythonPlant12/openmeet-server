@@ -76,8 +76,9 @@ fn access_token() -> String {
     jwt().create_access_token(Uuid::new_v4()).unwrap()
 }
 
-/// What a request carries in its body. Every handler reads its path, query, and body before it checks
-/// the token, so each route gets inputs that pass those extractors and reach the auth check.
+/// What a request carries in its body. Handlers that have not moved to the signed-in user extractor read
+/// their path, query, and body before they check the token, so every route gets inputs that pass those
+/// extractors and reach the auth check. The tables stay valid once a route checks the token first.
 #[derive(Clone, Copy)]
 enum Payload {
     None,
@@ -382,6 +383,65 @@ async fn admin_routes_reject_missing_token_with_401() {
 }
 
 #[tokio::test]
+async fn admin_routes_reject_invalid_token_with_401() {
+    let router = test_router();
+    for route in admin_routes() {
+        let response = send(&router, request(&route, Some("not-a-token"))).await;
+        let what = describe(&route);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(
+            body_text(response).await,
+            "Invalid or expired token",
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_bearer_authorization_is_rejected_with_401() {
+    let router = test_router();
+    for route in [get("/auth/me"), get("/admin/me")] {
+        let request = Request::builder()
+            .uri(&route.path)
+            .header(header::AUTHORIZATION, "Basic YWRhOnNlY3JldA==")
+            .body(Body::empty())
+            .unwrap();
+        let response = send(&router, request).await;
+        let what = describe(&route);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(
+            body_text(response).await,
+            "Invalid authorization format",
+            "{what}"
+        );
+    }
+}
+
+/// Routes that take the signed-in user or admin extractor check the token before they read the path,
+/// query, or body, so a request without a token gets 401 even when its inputs are malformed.
+#[tokio::test]
+async fn extractor_routes_check_the_token_before_their_inputs() {
+    let router = test_router();
+    for route in [
+        patch("/admin/users/not-a-uuid", "{"),
+        delete("/admin/users/not-a-uuid"),
+        get("/admin/users?page=not-a-number"),
+        post("/admin/roles", "{"),
+        post("/admin/roles", "{}"),
+        patch("/admin/roles/contract", "not json"),
+    ] {
+        let response = send(&router, request(&route, None)).await;
+        let what = describe(&route);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(
+            body_text(response).await,
+            "Missing authorization header",
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn deleted_legacy_routes_return_404() {
     let router = test_router();
     let token = access_token();
@@ -470,6 +530,7 @@ async fn auth_routes_are_public() {
             "{what}"
         );
         assert_request_id(&response, &what);
+        assert_eq!(body_text(response).await, INTERNAL_SERVER_ERROR, "{what}");
     }
 }
 
@@ -505,8 +566,14 @@ async fn database_failures_return_the_shared_500_body() {
     let router = test_router();
     let token = access_token();
     let id = Uuid::new_v4();
-    // Routes whose errors already go through the shared error type.
+    // Routes whose errors already go through the shared error type. The admin routes fail in the admin
+    // extractor, which loads the role and its permissions.
     for route in [
+        get("/auth/me"),
+        get("/admin/me"),
+        get("/admin/overview"),
+        get("/admin/roles"),
+        delete("/admin/roles/contract"),
         get("/social/badges"),
         get("/social/notifications"),
         post(format!("/social/notifications/{id}/read"), "{}"),

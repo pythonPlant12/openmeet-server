@@ -4,16 +4,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{Json, extract::State};
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{ApiResult, authorize, internal_error};
+use super::{ApiResult, internal_error};
 use crate::{
-    AppState,
+    AppState, auth,
     schema::{call_sessions, meeting_participants, meeting_rooms, meeting_sessions, users},
 };
 
@@ -60,9 +60,9 @@ struct LiveParticipant {
 // GET /admin/rooms
 pub(super) async fn list_live_rooms(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _admin: auth::AdminUser,
 ) -> ApiResult<Vec<LiveRoom>> {
-    let (_, mut conn) = authorize(&state, &headers, None).await?;
+    let mut conn = state.pool.get().await.map_err(internal_error)?;
 
     let sessions: Vec<(Uuid, String, DateTime<Utc>)> = meeting_sessions::table
         .filter(meeting_sessions::ended_at.is_null())

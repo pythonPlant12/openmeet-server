@@ -26,7 +26,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{AppState, auth::extract_user_id};
+use crate::{AppState, auth::extractors::extract_user_id};
 
 const MAX_URL_BYTES: usize = 2_048;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(6);
