@@ -75,17 +75,3 @@ impl From<PoolError> for ApiError {
         Self::internal(error)
     }
 }
-
-/// Lets handlers that return `ApiError` call code that still returns `(StatusCode, String)`, and the
-/// other way round, while features move to `ApiError`. Both conversions go once every feature has moved.
-impl From<(StatusCode, String)> for ApiError {
-    fn from((status, message): (StatusCode, String)) -> Self {
-        Self::new(status, message)
-    }
-}
-
-impl From<ApiError> for (StatusCode, String) {
-    fn from(error: ApiError) -> Self {
-        (error.status, error.message)
-    }
-}

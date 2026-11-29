@@ -14,7 +14,7 @@ use super::{
     serializers::{
         AuthResponse, LoginRequest, RefreshRequest, RegisterRequest, TokenResponse, UserResponse,
     },
-    services::normalize_nickname,
+    services::{end_sessions, normalize_nickname},
 };
 use crate::{
     AppState,
@@ -129,10 +129,7 @@ pub(super) async fn refresh(
 
     // A role that loses app.login ends every session at its next refresh.
     if !has_permission(&mut conn, user_id, Permission::AppLogin).await? {
-        diesel::delete(refresh_tokens::table.filter(refresh_tokens::user_id.eq(user_id)))
-            .execute(&mut conn)
-            .await
-            .ok();
+        end_sessions(&mut conn, user_id).await.ok();
         return Err(ApiError::unauthorized("This account is suspended"));
     }
 

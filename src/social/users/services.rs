@@ -53,7 +53,7 @@ pub(crate) fn user_search_pattern(query: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::validated_user_search_query;
+    use super::{user_search_pattern, validated_user_search_query};
 
     #[test]
     fn validates_user_search_queries() {
@@ -61,5 +61,10 @@ mod tests {
         assert_eq!(validated_user_search_query(" "), None);
         assert_eq!(validated_user_search_query("a"), None);
         assert_eq!(validated_user_search_query(&"a".repeat(81)), None);
+    }
+
+    #[test]
+    fn search_patterns_match_like_wildcards_literally() {
+        assert_eq!(user_search_pattern(r"50%_off\"), r"%50\%\_off\\%");
     }
 }

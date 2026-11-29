@@ -77,9 +77,8 @@ fn access_token() -> String {
     jwt().create_access_token(Uuid::new_v4()).unwrap()
 }
 
-/// What a request carries in its body. Handlers that have not moved to the signed-in user extractor read
-/// their path, query, and body before they check the token, so every route gets inputs that pass those
-/// extractors and reach the auth check. The tables stay valid once a route checks the token first.
+/// What a request carries in its body. Every route gets inputs that pass its path, query, and body
+/// extractors, so the route tables reach the auth check whatever order a handler lists its extractors in.
 #[derive(Clone, Copy)]
 enum Payload {
     None,
@@ -639,8 +638,8 @@ async fn database_failures_return_the_shared_500_body() {
     let router = test_router();
     let token = access_token();
     let id = Uuid::new_v4();
-    // Routes whose errors already go through the shared error type. The admin routes fail in the admin
-    // extractor, which loads the role and its permissions.
+    // Routes that reach the database. The admin routes fail in the admin extractor, which loads the role
+    // and its permissions.
     for route in [
         get("/auth/me"),
         get("/admin/me"),

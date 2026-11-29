@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::{
     deletion::delete_account,
     serializers::{ManagedUserResponse, UpdateUserRequest, UsersPage, UsersQuery},
+    services::user_search_pattern,
 };
 use crate::{
     AppState,
@@ -99,7 +100,7 @@ async fn list_users(
         .filter(|search| !search.is_empty())
         .map(|search| {
             let search: String = search.chars().take(MAX_SEARCH_LENGTH).collect();
-            format!("%{}%", escape_like(&search))
+            user_search_pattern(&search)
         });
     let role = query.role.filter(|role| !role.is_empty());
 
@@ -232,21 +233,4 @@ async fn load_user(
         .first::<ManagedUserRow>(conn)
         .await
         .map(ManagedUserResponse::from)
-}
-
-fn escape_like(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::escape_like;
-
-    #[test]
-    fn escapes_like_wildcards() {
-        assert_eq!(escape_like(r"50%_off\"), r"50\%\_off\\");
-    }
 }
