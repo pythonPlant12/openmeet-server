@@ -1,21 +1,6 @@
 // @generated automatically by Diesel CLI.
 
 diesel::table! {
-    call_invitations (id) {
-        id -> Uuid,
-        caller_id -> Uuid,
-        callee_id -> Uuid,
-        #[max_length = 128]
-        room_id -> Varchar,
-        #[max_length = 20]
-        status -> Varchar,
-        expires_at -> Timestamptz,
-        created_at -> Timestamptz,
-        responded_at -> Nullable<Timestamptz>,
-    }
-}
-
-diesel::table! {
     call_session_members (call_session_id, user_id) {
         call_session_id -> Uuid,
         user_id -> Uuid,
@@ -203,17 +188,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    meeting_history (id) {
-        id -> Uuid,
-        user_id -> Uuid,
-        #[max_length = 128]
-        room_id -> Varchar,
-        last_joined_at -> Timestamptz,
-        created_at -> Timestamptz,
-    }
-}
-
-diesel::table! {
     group_invitations (id) {
         id -> Uuid,
         conversation_id -> Uuid,
@@ -352,7 +326,6 @@ diesel::joinable!(role_permissions -> roles (role_name));
 diesel::joinable!(users -> roles (role));
 
 diesel::allow_tables_to_appear_in_same_query!(
-    call_invitations,
     call_read_states,
     call_session_members,
     call_sessions,
@@ -365,7 +338,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     direct_message_requests,
     friendships,
     group_invitations,
-    meeting_history,
     meeting_participants,
     meeting_room_invitations,
     meeting_rooms,

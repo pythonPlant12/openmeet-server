@@ -4,10 +4,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::schema::{
-    call_invitations, call_session_members, call_sessions, conversation_members,
-    conversation_message_attachments, conversation_messages, conversations,
-    direct_message_requests, friendships, group_invitations, meeting_history, notifications,
-    revoked_sfu_rooms, user_presence, users,
+    call_session_members, call_sessions, conversation_members, conversation_message_attachments,
+    conversation_messages, conversations, direct_message_requests, friendships, group_invitations,
+    notifications, revoked_sfu_rooms, user_presence, users,
 };
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -269,48 +268,6 @@ pub struct NewNotification<'a> {
 }
 
 #[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = call_invitations)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct CallInvitation {
-    pub id: Uuid,
-    pub caller_id: Uuid,
-    pub callee_id: Uuid,
-    pub room_id: String,
-    pub status: String,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-    pub responded_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = call_invitations)]
-pub struct NewCallInvitation {
-    pub caller_id: Uuid,
-    pub callee_id: Uuid,
-    pub room_id: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = meeting_history)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct MeetingHistory {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub room_id: String,
-    pub last_joined_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = meeting_history)]
-pub struct NewMeetingHistory {
-    pub user_id: Uuid,
-    pub room_id: String,
-    pub last_joined_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Queryable, Selectable)]
 #[diesel(table_name = user_presence)]
 #[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct UserPresence {
@@ -333,26 +290,8 @@ pub struct SearchUsersQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateCallRequest {
-    pub friend_id: Uuid,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RespondToCallRequest {
-    pub accept: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RespondToCallSessionRequest {
     pub accept: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecordMeetingRequest {
-    pub room_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -583,16 +522,6 @@ pub struct NotificationResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CallInvitationResponse {
-    pub id: Uuid,
-    pub room_id: String,
-    pub status: String,
-    pub expires_at: DateTime<Utc>,
-    pub caller: Option<FriendSummary>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CallSessionStartResponse {
     pub id: Uuid,
     pub room_id: String,
@@ -627,14 +556,6 @@ pub struct CallSessionResponse {
     pub accepted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_id: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MeetingHistoryResponse {
-    pub id: Uuid,
-    pub room_id: String,
-    pub last_joined_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize)]

@@ -73,11 +73,11 @@ pub enum SocialAlert {
     },
 }
 
-/// Which endpoint answers the call: `/social/calls/{id}/respond` or `/call-sessions/{id}/respond`.
+/// Which endpoint answers the call. Every call is now answered at `/call-sessions/{id}/respond`;
+/// the field stays so the alert keeps its wire shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AlertCallKind {
-    Invitation,
     Session,
 }
 
