@@ -13,7 +13,7 @@ use image::{ImageFormat, ImageReader, Limits, imageops::FilterType};
 use serde::Deserialize;
 
 use crate::{
-    social::{handlers::storage_error, has_matching_if_none_match},
+    common::http::has_matching_if_none_match, social::handlers::storage_error,
     storage::AvatarStorage,
 };
 

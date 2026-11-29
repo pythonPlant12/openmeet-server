@@ -19,7 +19,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{AppState, schema::users, social::models::UserStatus};
+use crate::{AppState, common, schema::users, social::models::UserStatus};
 
 const EVENT_CAPACITY: usize = 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -260,11 +260,7 @@ fn is_allowed_origin(headers: &HeaderMap) -> bool {
     else {
         return false;
     };
-    let origins = std::env::var("CORS_ALLOWED_ORIGINS").unwrap_or_else(|_| {
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"
-            .to_string()
-    });
-    origins.split(',').any(|allowed| allowed.trim() == origin)
+    common::http::is_allowed_origin(origin)
 }
 
 async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Option<(Uuid, i64)> {

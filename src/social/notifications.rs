@@ -13,12 +13,10 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::extract_user_id,
+    common::ApiResult,
     schema::{notifications, users},
     social::models::{NewNotification, Notification, NotificationResponse},
 };
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
-type EmptyResult = Result<StatusCode, (StatusCode, String)>;
 
 pub(crate) fn notification_routes() -> Router<AppState> {
     Router::new()
@@ -48,9 +46,9 @@ pub(crate) async fn create_notification(
 async fn list_notifications(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> ApiResult<Vec<NotificationResponse>> {
+) -> ApiResult<Json<Vec<NotificationResponse>>> {
     let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
     let notifications_with_actors: Vec<(Notification, String)> = notifications::table
         .inner_join(users::table.on(users::id.eq(notifications::actor_id)))
         .filter(notifications::recipient_id.eq(user_id))
@@ -59,8 +57,7 @@ async fn list_notifications(
         .limit(100)
         .select((Notification::as_select(), users::name))
         .load(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
 
     Ok(Json(
         notifications_with_actors
@@ -74,9 +71,9 @@ async fn mark_notification_read(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(notification_id): Path<Uuid>,
-) -> EmptyResult {
+) -> ApiResult<StatusCode> {
     let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
 
     diesel::update(
         notifications::table
@@ -86,8 +83,7 @@ async fn mark_notification_read(
     )
     .set(notifications::read_at.eq(Utc::now()))
     .execute(&mut conn)
-    .await
-    .map_err(internal_error)?;
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -101,14 +97,6 @@ fn notification_response(notification: Notification, actor_name: String) -> Noti
         data: notification.data,
         created_at: notification.created_at,
     }
-}
-
-fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
-    tracing::error!(error = %error, "Social notification database operation failed");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Notification unavailable".to_string(),
-    )
 }
 
 #[cfg(test)]

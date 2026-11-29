@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
 };
 use chrono::{DateTime, Utc};
 use diesel::{
@@ -22,14 +22,13 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::extract_user_id,
+    common::{ApiError, ApiResult},
     schema::{conversation_message_attachments as attachments, conversation_messages as messages},
     social::{
         messages::{attachment_url, authorize_conversation_access},
         models::{ConversationMessageAttachment, MessageAttachmentResponse, VoiceMessageDetails},
     },
 };
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 
 const DEFAULT_PAGE_SIZE: i64 = 30;
 const MAX_PAGE_SIZE: i64 = 60;
@@ -107,19 +106,17 @@ fn attachment_condition(kind: SharedMediaKind) -> Option<String> {
     }
 }
 
-fn validate_page(query: &SharedMediaQuery) -> Result<i64, (StatusCode, String)> {
+fn validate_page(query: &SharedMediaQuery) -> ApiResult<i64> {
     if query.before.is_some_and(|sequence| sequence <= 0) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "before must be a positive server sequence".to_string(),
+        return Err(ApiError::bad_request(
+            "before must be a positive server sequence",
         ));
     }
     let limit = query.limit.unwrap_or(DEFAULT_PAGE_SIZE);
     if !(1..=MAX_PAGE_SIZE).contains(&limit) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("limit must be between 1 and {MAX_PAGE_SIZE}"),
-        ));
+        return Err(ApiError::bad_request(format!(
+            "limit must be between 1 and {MAX_PAGE_SIZE}"
+        )));
     }
     Ok(limit)
 }
@@ -129,10 +126,10 @@ pub(crate) async fn list_shared_media(
     headers: HeaderMap,
     Path(conversation_id): Path<Uuid>,
     Query(query): Query<SharedMediaQuery>,
-) -> ApiResult<SharedMediaPage> {
+) -> ApiResult<Json<SharedMediaPage>> {
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let limit = validate_page(&query)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
     authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
 
     let before = query.before.unwrap_or(i64::MAX);
@@ -152,7 +149,7 @@ async fn attachment_page(
     condition: &str,
     before: i64,
     limit: i64,
-) -> Result<SharedMediaPage, (StatusCode, String)> {
+) -> ApiResult<SharedMediaPage> {
     let mut sequences: Vec<i64> = attachments::table
         .inner_join(messages::table)
         .filter(messages::conversation_id.eq(conversation_id))
@@ -163,8 +160,7 @@ async fn attachment_page(
         .order(messages::sequence.desc())
         .limit(limit + 1)
         .load(conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     let next_before = page_cursor(&mut sequences, limit);
     if sequences.is_empty() {
         return Ok(SharedMediaPage {
@@ -193,8 +189,7 @@ async fn attachment_page(
                 ),
             ))
             .load(conn)
-            .await
-            .map_err(internal_error)?;
+            .await?;
     let items = rows
         .into_iter()
         .map(
@@ -226,7 +221,7 @@ async fn link_page(
     conversation_id: Uuid,
     before: i64,
     limit: i64,
-) -> Result<SharedMediaPage, (StatusCode, String)> {
+) -> ApiResult<SharedMediaPage> {
     let mut rows: Vec<(i64, Uuid, String, DateTime<Utc>, String)> = messages::table
         .filter(messages::conversation_id.eq(conversation_id))
         .filter(messages::sequence.lt(before))
@@ -241,8 +236,7 @@ async fn link_page(
             messages::content,
         ))
         .load(conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
     let next_before = if rows.len() as i64 > limit {
         rows.truncate(limit as usize);
         rows.last().map(|row| row.0)
@@ -279,9 +273,9 @@ pub(crate) async fn shared_media_counts(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(conversation_id): Path<Uuid>,
-) -> ApiResult<SharedMediaCounts> {
+) -> ApiResult<Json<SharedMediaCounts>> {
     let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
     authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
 
     let mut counts = HashMap::new();
@@ -299,8 +293,7 @@ pub(crate) async fn shared_media_counts(
             ))
             .select(count_star())
             .first(&mut conn)
-            .await
-            .map_err(internal_error)?;
+            .await?;
         counts.insert(kind_key(kind), count);
     }
     let links: i64 = messages::table
@@ -308,8 +301,7 @@ pub(crate) async fn shared_media_counts(
         .filter(sql::<Bool>(HAS_LINK))
         .select(count_star())
         .first(&mut conn)
-        .await
-        .map_err(internal_error)?;
+        .await?;
 
     Ok(Json(SharedMediaCounts {
         media: counts["media"],
@@ -328,14 +320,6 @@ fn kind_key(kind: SharedMediaKind) -> &'static str {
         SharedMediaKind::Links => "links",
         SharedMediaKind::Gifs => "gifs",
     }
-}
-
-fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
-    tracing::error!("Shared media API error: {error}");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Internal server error".to_string(),
-    )
 }
 
 #[cfg(test)]

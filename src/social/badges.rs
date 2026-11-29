@@ -1,12 +1,7 @@
 //! Badge counts for the workspace sidebar: conversations with unread messages or pending requests,
 //! incoming friend requests, and missed calls the user has not read yet.
 
-use axum::{
-    Json, Router,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    routing::get,
-};
+use axum::{Json, Router, extract::State, http::HeaderMap, routing::get};
 use diesel::{
     prelude::*,
     sql_types::{BigInt, Uuid as SqlUuid},
@@ -15,9 +10,9 @@ use diesel_async::RunQueryDsl;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{AppState, auth::extract_user_id, social::call_sessions::missed_call_sql};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
+use crate::{
+    AppState, auth::extract_user_id, common::ApiResult, social::call_sessions::missed_call_sql,
+};
 
 #[derive(Debug, Serialize, QueryableByName, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -34,21 +29,23 @@ pub fn badge_routes() -> Router<AppState> {
     Router::new().route("/", get(get_badges))
 }
 
-async fn get_badges(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<BadgeCounts> {
+async fn get_badges(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<BadgeCounts>> {
     let user_id = extract_user_id(&state.jwt, &headers)?;
-    let mut conn = state.pool.get().await.map_err(internal_error)?;
+    let mut conn = state.pool.get().await?;
     Ok(Json(load_badges(&mut conn, user_id).await?))
 }
 
 async fn load_badges(
     conn: &mut diesel_async::AsyncPgConnection,
     user_id: Uuid,
-) -> Result<BadgeCounts, (StatusCode, String)> {
-    diesel::sql_query(badges_sql())
+) -> ApiResult<BadgeCounts> {
+    Ok(diesel::sql_query(badges_sql())
         .bind::<SqlUuid, _>(user_id)
         .get_result(conn)
-        .await
-        .map_err(internal_error)
+        .await?)
 }
 
 /// The counts mirror what the sidebar lists: conversations come from group memberships and from direct
@@ -96,14 +93,6 @@ fn badges_sql() -> String {
                     WHERE r.call_session_id = s.id AND r.user_id = $1)
             )::BIGINT AS calls",
         missed = missed_call_sql(),
-    )
-}
-
-fn internal_error(error: impl std::fmt::Display) -> (StatusCode, String) {
-    tracing::error!(%error, "Badge request failed");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Internal server error".to_string(),
     )
 }
 
