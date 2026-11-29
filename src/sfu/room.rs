@@ -521,7 +521,7 @@ impl Room {
                 id: message.id,
                 participant_id: message.participant_id.clone(),
                 participant_name: message.participant_name.clone(),
-                message: crate::social::message_excerpt(&message.message),
+                message: crate::social::messages::services::excerpt(&message.message),
             })
     }
 

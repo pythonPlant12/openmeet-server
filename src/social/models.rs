@@ -3,10 +3,7 @@ use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-    schema::{conversation_message_attachments, conversation_messages, group_invitations},
-    social::users::models::UserStatus,
-};
+use crate::{schema::group_invitations, social::users::models::UserStatus};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -36,57 +33,6 @@ impl GroupAccessPolicy {
             _ => None,
         }
     }
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = conversation_messages)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct ConversationMessage {
-    pub sequence: i64,
-    pub conversation_id: Uuid,
-    pub sender_id: Uuid,
-    pub sender_name: String,
-    pub content: String,
-    pub created_at: DateTime<Utc>,
-    pub reply_to_sequence: Option<i64>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = conversation_messages)]
-pub struct NewConversationMessage {
-    pub conversation_id: Uuid,
-    pub sender_id: Uuid,
-    pub sender_name: String,
-    pub content: String,
-    pub reply_to_sequence: Option<i64>,
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = conversation_message_attachments)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct ConversationMessageAttachment {
-    pub id: Uuid,
-    pub message_sequence: i64,
-    pub storage_key: String,
-    pub file_name: String,
-    pub content_type: String,
-    pub byte_size: i64,
-    pub created_at: DateTime<Utc>,
-    pub voice_duration_ms: Option<i32>,
-    pub voice_waveform: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = conversation_message_attachments)]
-pub struct NewConversationMessageAttachment {
-    pub id: Uuid,
-    pub message_sequence: i64,
-    pub storage_key: String,
-    pub file_name: String,
-    pub content_type: String,
-    pub byte_size: i64,
-    pub voice_duration_ms: Option<i32>,
-    pub voice_waveform: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,25 +83,6 @@ pub struct GroupCodeInfoRequest {
 pub struct JoinGroupByCodeRequest {
     pub group_code: String,
     pub password: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateConversationMessageRequest {
-    pub content: String,
-    /// Quotes an earlier message of the same conversation.
-    pub reply_to_sequence: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ToggleMessageReactionRequest {
-    pub emoji: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ListConversationMessagesQuery {
-    pub before: Option<i64>,
-    pub limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -315,88 +242,9 @@ pub struct GroupInvitationResponse {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationMessageResponse {
-    pub sequence: i64,
-    pub conversation_id: Uuid,
-    pub sender_id: Uuid,
-    pub sender_name: String,
-    pub sender_nickname: String,
-    pub content: String,
-    pub created_at: DateTime<Utc>,
-    pub reply_to: Option<MessageReplyPreview>,
-    pub reactions: Vec<MessageReactionSummary>,
-    pub attachments: Vec<MessageAttachmentResponse>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageAttachmentResponse {
-    pub id: Uuid,
-    pub file_name: String,
-    pub content_type: String,
-    pub byte_size: i64,
-    pub url: String,
-    /// Recorded length and loudness of a voice message, so players need not decode the audio.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub voice: Option<VoiceMessageDetails>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct VoiceMessageDetails {
-    pub duration_ms: i32,
-    /// Loudness bars from 0 to 255, oldest first.
-    pub waveform: Vec<u8>,
-}
-
-impl VoiceMessageDetails {
-    pub fn from_columns(duration_ms: Option<i32>, waveform: Option<Vec<u8>>) -> Option<Self> {
-        Some(Self {
-            duration_ms: duration_ms?,
-            waveform: waveform?,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageReplyPreview {
-    pub sequence: i64,
-    pub sender_id: Uuid,
-    pub sender_name: String,
-    pub sender_nickname: String,
-    /// A short excerpt; the full quoted message stays in the conversation history.
-    pub content: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachment_file_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attachment_count: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageReactionSummary {
-    pub emoji: String,
-    pub count: i64,
-    pub reacted_by_me: bool,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationMessagesResponse {
-    pub messages: Vec<ConversationMessageResponse>,
-    pub next_before: Option<i64>,
-    pub first_unread_sequence: Option<i64>,
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        CreateGroupRequest, GroupCodeInfoRequest, JoinGroupByCodeRequest, MessageReplyPreview,
-    };
-    use uuid::Uuid;
+    use super::{CreateGroupRequest, GroupCodeInfoRequest, JoinGroupByCodeRequest};
 
     #[test]
     fn defaults_initial_group_members_to_empty() {
@@ -430,38 +278,6 @@ mod tests {
                 "group_code": "calm-harbor-123abc"
             }))
             .is_err()
-        );
-    }
-
-    #[test]
-    fn serializes_reply_attachment_metadata_only_when_present() {
-        let mut preview = MessageReplyPreview {
-            sequence: 1,
-            sender_id: Uuid::nil(),
-            sender_name: "Ada".to_string(),
-            sender_nickname: "ada".to_string(),
-            content: "Attachment".to_string(),
-            attachment_file_name: None,
-            attachment_count: None,
-        };
-
-        let without_attachments = serde_json::to_value(&preview).unwrap();
-        assert!(without_attachments.get("attachmentFileName").is_none());
-        assert!(without_attachments.get("attachmentCount").is_none());
-
-        preview.attachment_file_name = Some("report.pdf".to_string());
-        preview.attachment_count = Some(2);
-        assert_eq!(
-            serde_json::to_value(preview).unwrap(),
-            serde_json::json!({
-                "sequence": 1,
-                "senderId": "00000000-0000-0000-0000-000000000000",
-                "senderName": "Ada",
-                "senderNickname": "ada",
-                "content": "Attachment",
-                "attachmentFileName": "report.pdf",
-                "attachmentCount": 2,
-            })
         );
     }
 }

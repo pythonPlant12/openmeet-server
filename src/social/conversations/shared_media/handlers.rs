@@ -23,8 +23,10 @@ use crate::{
     schema::{conversation_message_attachments as attachments, conversation_messages as messages},
     social::{
         conversations::services::authorize_conversation_access,
-        messages::attachment_url,
-        models::{ConversationMessageAttachment, MessageAttachmentResponse, VoiceMessageDetails},
+        messages::{
+            models::ConversationMessageAttachment,
+            services::{MessageAttachmentResponse, VoiceMessageDetails, attachment_url},
+        },
     },
 };
 

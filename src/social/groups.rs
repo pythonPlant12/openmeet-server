@@ -1,6 +1,5 @@
-//! Groups, their members, invitations, and avatars, plus the message routes, until groups and messages
-//! move to the feature layout. Group writes to the conversation tables go through
-//! `social::conversations::services`.
+//! Groups, their members, invitations, and avatars, until groups move to the feature layout. Group
+//! writes to the conversation tables go through `social::conversations::services`.
 
 use std::collections::HashSet;
 
@@ -52,10 +51,6 @@ use crate::{
         events::services::SocialResource,
         friends::services::are_friends,
         group_invitations,
-        messages::{
-            create_message, create_message_with_attachments, get_message_attachment, list_messages,
-            toggle_message_reaction,
-        },
         models::{
             AddConversationMemberRequest, CreateGroupRequest, GroupAccessPolicy, GroupCandidate,
             GroupCandidatesPage, GroupCandidatesQuery, GroupCodeInfoRequest, GroupInfoResponse,
@@ -112,8 +107,8 @@ impl From<ApiError> for ConversationError {
     }
 }
 
-/// The group, group invitation, and message routes under `/social/conversations`. The conversations
-/// feature's own routes are merged beside them.
+/// The group and group invitation routes under `/social/conversations`. The conversations and messages
+/// features' own routes are merged beside them.
 pub(super) fn group_and_message_routes() -> Router<AppState> {
     Router::new()
         .route("/groups", get(list_groups).post(create_group))
@@ -162,21 +157,6 @@ pub(super) fn group_and_message_routes() -> Router<AppState> {
             post(update_group_member_role),
         )
         .route("/groups/{id}", delete(delete_group).patch(update_group))
-        .route("/{id}/messages", get(list_messages).post(create_message))
-        .route(
-            "/{id}/messages/attachments",
-            post(create_message_with_attachments).layer(DefaultBodyLimit::max(
-                crate::social::messages::MAX_ATTACHMENT_REQUEST_BYTES,
-            )),
-        )
-        .route(
-            "/{id}/attachments/{attachment_id}",
-            get(get_message_attachment),
-        )
-        .route(
-            "/{id}/messages/{sequence}/reactions",
-            post(toggle_message_reaction),
-        )
 }
 
 async fn list_groups(

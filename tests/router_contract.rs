@@ -464,6 +464,14 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         get("/social/call-sessions/not-a-uuid"),
         post("/social/call-sessions/not-a-uuid/respond", "{"),
         post("/social/call-sessions/not-a-uuid/cancel", "{}"),
+        get("/social/conversations/not-a-uuid/messages?before=not-a-number"),
+        post("/social/conversations/not-a-uuid/messages", "{"),
+        multipart("/social/conversations/not-a-uuid/messages/attachments"),
+        get("/social/conversations/not-a-uuid/attachments/not-a-uuid"),
+        post(
+            "/social/conversations/not-a-uuid/messages/not-a-number/reactions",
+            "{",
+        ),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -638,6 +646,17 @@ async fn database_failures_return_the_shared_500_body() {
         delete(format!("/social/conversations/{id}")),
         get(format!("/social/conversations/{id}/shared?kind=media")),
         get(format!("/social/conversations/{id}/shared/counts")),
+        get(format!("/social/conversations/{id}/messages")),
+        post(
+            format!("/social/conversations/{id}/messages"),
+            r#"{"content":"hello"}"#,
+        ),
+        multipart(format!("/social/conversations/{id}/messages/attachments")),
+        get(format!("/social/conversations/{id}/attachments/{id}")),
+        post(
+            format!("/social/conversations/{id}/messages/1/reactions"),
+            r#"{"emoji":"👍"}"#,
+        ),
         get("/admin/rooms"),
         post("/social/meeting-rooms", r#"{"accessPolicy":"open"}"#),
         get("/social/meeting-rooms/contract-room"),

@@ -5,8 +5,7 @@
 //!
 //! Owners that have moved to the feature layout delete their rows through their `delete_user_data`
 //! service; conversations also passes on the user's groups and deletes the conversations that end with
-//! the account. Calls revoke the rooms of the conversations that end. The message writes below stay inline
-//! until messages moves and adds its own service.
+//! the account. Calls revoke the rooms of the conversations that end.
 
 use std::collections::HashSet;
 
@@ -26,14 +25,11 @@ use crate::{
         },
         history, meetings,
     },
-    schema::{
-        call_session_members, call_sessions, conversation_message_attachments,
-        conversation_messages, users,
+    schema::{call_session_members, call_sessions, users},
+    social::{
+        conversations, events::services::SocialResource, friends, messages, notifications, presence,
     },
-    social::{conversations, events::services::SocialResource, friends, notifications, presence},
 };
-
-const DELETED_USER_NAME: &str = "Deleted user";
 
 /// What is left to clean up outside the database once the account is gone.
 #[derive(Default)]
@@ -137,15 +133,7 @@ async fn delete_account_rows(
             .await?,
     );
 
-    diesel::update(
-        conversation_messages::table.filter(conversation_messages::sender_id.eq(user_id)),
-    )
-    .set((
-        conversation_messages::sender_id.eq(DELETED_USER_ID),
-        conversation_messages::sender_name.eq(DELETED_USER_NAME),
-    ))
-    .execute(conn)
-    .await?;
+    messages::services::delete_user_data(conn, user_id).await?;
     calls::services::delete_user_data(conn, user_id).await?;
     conversations::services::delete_user_data(conn, user_id).await?;
     auth::services::delete_user_data(conn, user_id).await?;
@@ -178,14 +166,8 @@ async fn delete_conversations(
         .select(call_sessions::sfu_room_id)
         .load(conn)
         .await?;
-    deleted.attachment_keys = conversation_message_attachments::table
-        .inner_join(conversation_messages::table.on(
-            conversation_messages::sequence.eq(conversation_message_attachments::message_sequence),
-        ))
-        .filter(conversation_messages::conversation_id.eq_any(conversation_ids))
-        .select(conversation_message_attachments::storage_key)
-        .load(conn)
-        .await?;
+    deleted.attachment_keys =
+        messages::services::attachment_keys_in_conversations(conn, conversation_ids).await?;
     calls::services::revoke_sfu_rooms(conn, &deleted.revoked_room_ids).await?;
     deleted
         .avatar_keys

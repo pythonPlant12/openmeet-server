@@ -1666,7 +1666,7 @@ async fn handle_message(
         }
 
         SignalingMessage::ChatReaction { message_id, emoji } => {
-            let Ok(emoji) = crate::social::validate_reaction(&emoji) else {
+            let Ok(emoji) = crate::social::messages::services::validate_reaction(&emoji) else {
                 warn!("Rejected invalid chat reaction from {}", participant_id);
                 return;
             };
