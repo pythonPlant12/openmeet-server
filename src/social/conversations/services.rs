@@ -20,11 +20,9 @@ use super::models::{Conversation, ConversationMember, NewConversation, NewConver
 use crate::{
     auth::models::DELETED_USER_ID,
     common::{ApiError, ApiResult},
+    rooms::calls::services::{LiveCallResponse, live_calls_for_conversations},
     schema::{conversation_hidden_states, conversation_members, conversations},
-    social::{
-        call_sessions::live_calls_for_conversations,
-        models::{GroupAccessPolicy, LiveCallResponse},
-    },
+    social::models::GroupAccessPolicy,
 };
 
 #[derive(Debug, Clone, Copy, Serialize)]

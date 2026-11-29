@@ -5,8 +5,8 @@
 //!
 //! Owners that have moved to the feature layout delete their rows through their `delete_user_data`
 //! service; conversations also passes on the user's groups and deletes the conversations that end with
-//! the account. The message and call writes below stay inline until those features move and add their
-//! own services.
+//! the account. Calls revoke the rooms of the conversations that end. The message writes below stay inline
+//! until messages moves and adds its own service.
 
 use std::collections::HashSet;
 
@@ -19,19 +19,18 @@ use crate::{
     AppState,
     auth::{self, models::DELETED_USER_ID},
     common::{ApiError, ApiResult},
-    rooms::{history, meetings},
+    rooms::{
+        calls::{
+            self,
+            services::{disconnect_user_from_sfu_rooms, revoke_and_close_sfu_rooms},
+        },
+        history, meetings,
+    },
     schema::{
         call_session_members, call_sessions, conversation_message_attachments,
-        conversation_messages, revoked_sfu_rooms, users,
+        conversation_messages, users,
     },
-    social::{
-        conversations,
-        events::services::SocialResource,
-        friends,
-        groups::{disconnect_user_from_sfu_rooms, revoke_and_close_sfu_rooms},
-        models::NewRevokedSfuRoom,
-        notifications, presence,
-    },
+    social::{conversations, events::services::SocialResource, friends, notifications, presence},
 };
 
 const DELETED_USER_NAME: &str = "Deleted user";
@@ -147,10 +146,7 @@ async fn delete_account_rows(
     ))
     .execute(conn)
     .await?;
-    diesel::update(call_sessions::table.filter(call_sessions::initiator_id.eq(user_id)))
-        .set(call_sessions::initiator_id.eq(DELETED_USER_ID))
-        .execute(conn)
-        .await?;
+    calls::services::delete_user_data(conn, user_id).await?;
     conversations::services::delete_user_data(conn, user_id).await?;
     auth::services::delete_user_data(conn, user_id).await?;
 
@@ -190,18 +186,7 @@ async fn delete_conversations(
         .select(conversation_message_attachments::storage_key)
         .load(conn)
         .await?;
-    let tombstones = deleted
-        .revoked_room_ids
-        .iter()
-        .map(|sfu_room_id| NewRevokedSfuRoom { sfu_room_id })
-        .collect::<Vec<_>>();
-    if !tombstones.is_empty() {
-        diesel::insert_into(revoked_sfu_rooms::table)
-            .values(&tombstones)
-            .on_conflict_do_nothing()
-            .execute(conn)
-            .await?;
-    }
+    calls::services::revoke_sfu_rooms(conn, &deleted.revoked_room_ids).await?;
     deleted
         .avatar_keys
         .extend(conversations::services::delete_conversations(conn, conversation_ids).await?);

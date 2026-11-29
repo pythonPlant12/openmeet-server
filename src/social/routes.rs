@@ -1,9 +1,8 @@
-use axum::{Router, routing::post};
+use axum::Router;
 
 use super::{
-    badges, call_session_routes, conversations, events, friends, gifs,
-    groups::group_and_message_routes, link_previews, notifications, presence, start_call_session,
-    users,
+    badges, conversations, events, friends, gifs, groups::group_and_message_routes, link_previews,
+    notifications, presence, users,
 };
 use crate::AppState;
 
@@ -15,11 +14,6 @@ pub(crate) fn routes() -> Router<AppState> {
         .nest("/events", events::routes())
         .nest("/notifications", notifications::routes())
         .nest("/badges", badges::routes())
-        .route(
-            "/conversations/{id}/call-sessions",
-            post(start_call_session),
-        )
-        .nest("/call-sessions", call_session_routes())
         .nest("/link-previews", link_previews::routes())
         .nest("/gifs", gifs::routes())
         .nest(

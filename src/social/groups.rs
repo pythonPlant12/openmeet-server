@@ -27,6 +27,13 @@ use crate::{
     AppState,
     auth::extractors::extract_user_id,
     common::ApiError,
+    rooms::calls::{
+        models::NewRevokedSfuRoom,
+        services::{
+            disconnect_user_from_sfu_rooms, revoke_and_close_sfu_rooms,
+            revoke_group_call_memberships,
+        },
+    },
     schema::{
         call_session_members, call_sessions, conversation_members,
         conversation_message_attachments, conversation_messages, conversations, friendships,
@@ -53,9 +60,8 @@ use crate::{
             AddConversationMemberRequest, CreateGroupRequest, GroupAccessPolicy, GroupCandidate,
             GroupCandidatesPage, GroupCandidatesQuery, GroupCodeInfoRequest, GroupInfoResponse,
             GroupMemberResponse, GroupMembersPage, GroupSearchPage, GroupSearchQuery,
-            GroupSearchResult, JoinGroupByCodeRequest, JoinGroupRequest, NewRevokedSfuRoom,
-            PageQuery, UpdateConversationMemberRoleRequest, UpdateGroupPolicyRequest,
-            UpdateGroupRequest,
+            GroupSearchResult, JoinGroupByCodeRequest, JoinGroupRequest, PageQuery,
+            UpdateConversationMemberRoleRequest, UpdateGroupPolicyRequest, UpdateGroupRequest,
         },
         presence::services::visible_group_member_presence,
         users::{
@@ -1371,94 +1377,6 @@ async fn group_member_ids(
         .load(conn)
         .await
         .map_err(internal_error)
-}
-
-async fn revoke_group_call_memberships(
-    conn: &mut diesel_async::AsyncPgConnection,
-    group_id: Uuid,
-    user_id: Uuid,
-) -> Result<Vec<String>, ConversationError> {
-    // Expired calls can retain active SFU peers until every participant leaves.
-    let revocable_sessions = call_sessions::table
-        .filter(call_sessions::conversation_id.eq(group_id))
-        .filter(call_sessions::status.eq_any(["active", "expired"]));
-    let room_ids = revocable_sessions
-        .select(call_sessions::sfu_room_id)
-        .load::<String>(conn)
-        .await?;
-
-    diesel::update(
-        call_session_members::table
-            .filter(call_session_members::user_id.eq(user_id))
-            .filter(call_session_members::status.ne("declined"))
-            .filter(
-                call_session_members::call_session_id.eq_any(
-                    call_sessions::table
-                        .filter(call_sessions::conversation_id.eq(group_id))
-                        .filter(call_sessions::status.eq_any(["active", "expired"]))
-                        .select(call_sessions::id),
-                ),
-            ),
-    )
-    .set((
-        call_session_members::status.eq("declined"),
-        call_session_members::responded_at.eq(Some(Utc::now())),
-    ))
-    .execute(conn)
-    .await?;
-
-    Ok(room_ids)
-}
-
-pub(super) async fn disconnect_user_from_sfu_rooms(
-    state: &AppState,
-    room_ids: &[String],
-    user_id: Uuid,
-) {
-    for room_id in room_ids.iter().collect::<HashSet<_>>() {
-        if let Err(error) = state.room_repo.deny_room_user(room_id, user_id).await {
-            tracing::error!(%error, %room_id, %user_id, "Failed to deny SFU room user");
-            continue;
-        }
-        let Some(room_lock) = state.room_repo.get_room(room_id).await else {
-            continue;
-        };
-        let mut room = room_lock.write().await;
-        let participant_ids = room
-            .participants
-            .iter()
-            .filter(|(_, participant)| participant.participant.user_id == Some(user_id))
-            .map(|(participant_id, _)| participant_id.clone())
-            .collect::<Vec<_>>();
-        for participant_id in participant_ids {
-            room.remove_participant(&participant_id).await;
-        }
-    }
-}
-
-pub(super) async fn revoke_and_close_sfu_rooms(state: &AppState, room_ids: &[String]) {
-    for room_id in room_ids.iter().collect::<HashSet<_>>() {
-        let room_lock = match state.room_repo.revoke_room(room_id).await {
-            Ok(room_lock) => room_lock,
-            Err(error) => {
-                tracing::error!(%error, %room_id, "Failed to revoke in-memory SFU room");
-                continue;
-            }
-        };
-        let Some(room_lock) = room_lock else {
-            continue;
-        };
-
-        let mut room = room_lock.write().await;
-        let participant_ids = room.participants.keys().cloned().collect::<Vec<_>>();
-        for participant_id in participant_ids {
-            room.remove_participant(&participant_id).await;
-        }
-        drop(room);
-
-        metrics::counter!("sfu_rooms_deleted_total").increment(1);
-        metrics::gauge!("sfu_active_rooms").decrement(1.0);
-    }
 }
 
 pub(super) async fn publish_group_update(

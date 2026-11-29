@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::serializers::BadgeCounts;
 use crate::{
-    AppState, auth::CurrentUser, common::ApiResult, social::call_sessions::missed_call_sql,
+    AppState, auth::CurrentUser, common::ApiResult, rooms::calls::services::missed_call_sql,
 };
 
 // GET /social/badges

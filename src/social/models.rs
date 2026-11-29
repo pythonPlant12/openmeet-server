@@ -4,10 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    schema::{
-        call_session_members, call_sessions, conversation_message_attachments,
-        conversation_messages, group_invitations, revoked_sfu_rooms,
-    },
+    schema::{conversation_message_attachments, conversation_messages, group_invitations},
     social::users::models::UserStatus,
 };
 
@@ -90,59 +87,6 @@ pub struct NewConversationMessageAttachment {
     pub byte_size: i64,
     pub voice_duration_ms: Option<i32>,
     pub voice_waveform: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = call_sessions)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct CallSession {
-    pub id: Uuid,
-    pub conversation_id: Uuid,
-    pub initiator_id: Uuid,
-    pub sfu_room_id: String,
-    pub status: String,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = call_sessions)]
-pub struct NewCallSession {
-    pub conversation_id: Uuid,
-    pub initiator_id: Uuid,
-    pub sfu_room_id: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Queryable, Selectable)]
-#[diesel(table_name = call_session_members)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
-pub struct CallSessionMember {
-    pub call_session_id: Uuid,
-    pub user_id: Uuid,
-    pub status: String,
-    pub responded_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = call_session_members)]
-pub struct NewCallSessionMember {
-    pub call_session_id: Uuid,
-    pub user_id: Uuid,
-    pub status: String,
-    pub responded_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = revoked_sfu_rooms)]
-pub struct NewRevokedSfuRoom<'a> {
-    pub sfu_room_id: &'a str,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RespondToCallSessionRequest {
-    pub accept: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,52 +178,6 @@ impl GroupMemberRole {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateConversationMemberRoleRequest {
     pub role: GroupMemberRole,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CallSessionStartResponse {
-    pub id: Uuid,
-    pub room_id: String,
-    pub expires_at: DateTime<Utc>,
-    /// True when the conversation already had a live call and the caller joined it instead.
-    pub joined: bool,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IncomingCallSessionResponse {
-    pub id: Uuid,
-    pub conversation_id: Uuid,
-    pub initiator_id: Uuid,
-    /// Lets the ringing bar name the caller on any page, without the user's conversation list.
-    pub initiator_name: String,
-    /// The group's title for a group call; direct calls have none.
-    pub conversation_title: Option<String>,
-    pub expires_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CallSessionJoinResponse {
-    pub room_id: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CallSessionResponse {
-    pub accepted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub room_id: Option<String>,
-}
-
-/// A call that members of the conversation can join right now, with the users connected to it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LiveCallResponse {
-    pub id: Uuid,
-    pub member_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Serialize)]

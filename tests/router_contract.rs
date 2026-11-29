@@ -460,6 +460,10 @@ async fn extractor_routes_check_the_token_before_their_inputs() {
         delete("/social/conversations/not-a-uuid"),
         get("/social/conversations/not-a-uuid/shared?kind=music"),
         get("/social/conversations/not-a-uuid/shared/counts"),
+        post("/social/conversations/not-a-uuid/call-sessions", "{}"),
+        get("/social/call-sessions/not-a-uuid"),
+        post("/social/call-sessions/not-a-uuid/respond", "{"),
+        post("/social/call-sessions/not-a-uuid/cancel", "{}"),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -656,6 +660,14 @@ async fn database_failures_return_the_shared_500_body() {
         post(format!("/social/meeting-sessions/{id}/unread"), "{}"),
         get("/social/meeting-sessions/rooms/contract-room/summary"),
         get("/social/meeting-sessions/rooms/contract-room/presence"),
+        post(format!("/social/conversations/{id}/call-sessions"), "{}"),
+        get("/social/call-sessions/incoming"),
+        get(format!("/social/call-sessions/{id}")),
+        post(
+            format!("/social/call-sessions/{id}/respond"),
+            r#"{"accept":true}"#,
+        ),
+        post(format!("/social/call-sessions/{id}/cancel"), "{}"),
     ] {
         let response = send(&router, request(&route, Some(&token))).await;
         let what = describe(&route);
