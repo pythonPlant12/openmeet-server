@@ -20,7 +20,7 @@ use super::models::MeetingRoom;
 use crate::{
     db::DbPool,
     schema::{meeting_room_invitations, meeting_rooms},
-    social::groups::{models::GroupAccessPolicy, services::verify_group_password},
+    social::groups::services::{GroupAccessPolicy, verify_group_password},
 };
 
 /// Wrong passwords allowed per room within the window, so a room password cannot be guessed quickly.
@@ -283,7 +283,7 @@ mod tests {
         MeetingRoomAdmission, admission_without_password, failed_password_attempts,
         is_valid_room_id,
     };
-    use crate::social::groups::models::GroupAccessPolicy;
+    use crate::social::groups::services::GroupAccessPolicy;
 
     #[test]
     fn validates_room_ids() {

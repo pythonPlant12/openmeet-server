@@ -24,7 +24,7 @@ use crate::{
     AppState,
     auth::{
         CurrentUser,
-        permissions::{models::Permission, services::require_permission},
+        permissions::services::{Permission, require_permission},
     },
     common::{ApiError, ApiResult},
     schema::{conversation_message_attachments, conversation_messages},
@@ -32,10 +32,12 @@ use crate::{
         conversations::services::{authorize_conversation_access, bump_for_new_message},
         events::services::SocialResource,
     },
-    storage::AvatarStorage,
+    storage::ObjectStorage,
 };
 
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+const INVALID_UPLOAD: &str = "Invalid message attachment upload";
+const STORAGE_UNAVAILABLE: &str = "Attachment storage is unavailable";
 const MAX_ATTACHMENT_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 const MAX_FILE_NAME_BYTES: usize = 255;
@@ -85,7 +87,7 @@ pub(super) async fn create_message_with_attachments(
     let (content, reply_to_sequence, pending_attachments) =
         parse_attachment_message(multipart, conversation_id).await?;
 
-    let storage = state.avatar_storage.clone();
+    let storage = state.object_storage.clone();
     let uploaded_attachments = upload_attachments(storage.as_ref(), pending_attachments).await?;
     let uploaded_keys = uploaded_attachments
         .iter()
@@ -191,16 +193,13 @@ pub(super) async fn get_message_attachment(
         .select(ConversationMessageAttachment::as_select())
         .first(&mut conn)
         .await
-        .map_err(|error| match error {
-            diesel::result::Error::NotFound => ApiError::not_found("Attachment not found"),
-            error => error.into(),
-        })?;
+        .map_err(ApiError::when_not_found("Attachment not found"))?;
     drop(conn);
     let object = state
-        .avatar_storage
+        .object_storage
         .download(&attachment.storage_key)
         .await
-        .map_err(attachment_storage_error)?;
+        .map_err(ApiError::storage_unavailable(STORAGE_UNAVAILABLE))?;
     let content_type = attachment.content_type;
     Response::builder()
         .status(StatusCode::OK)
@@ -238,7 +237,11 @@ async fn parse_attachment_message(
     let mut attachments = Vec::new();
     let mut attachment_bytes = 0;
 
-    while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(ApiError::invalid_upload(INVALID_UPLOAD))?
+    {
         let name = field
             .name()
             .map(str::to_owned)
@@ -347,7 +350,11 @@ fn parse_voice_details(bytes: &[u8], content_type: &str) -> ApiResult<VoiceMessa
 
 async fn read_multipart_field(mut field: Field<'_>, max_bytes: usize) -> ApiResult<Vec<u8>> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(ApiError::invalid_upload(INVALID_UPLOAD))?
+    {
         if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
             return Err(ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -360,7 +367,7 @@ async fn read_multipart_field(mut field: Field<'_>, max_bytes: usize) -> ApiResu
 }
 
 async fn upload_attachments(
-    storage: &dyn AvatarStorage,
+    storage: &dyn ObjectStorage,
     attachments: Vec<PendingAttachment>,
 ) -> ApiResult<Vec<UploadedAttachment>> {
     let mut uploaded = Vec::with_capacity(attachments.len());
@@ -377,7 +384,7 @@ async fn upload_attachments(
             .await
         {
             delete_uploaded_attachments(storage, &uploaded_keys).await;
-            return Err(attachment_storage_error(error));
+            return Err(ApiError::storage_unavailable(STORAGE_UNAVAILABLE)(error));
         }
         uploaded.push(UploadedAttachment {
             id: attachment.id,
@@ -391,25 +398,12 @@ async fn upload_attachments(
     Ok(uploaded)
 }
 
-async fn delete_uploaded_attachments(storage: &dyn AvatarStorage, keys: &[String]) {
+async fn delete_uploaded_attachments(storage: &dyn ObjectStorage, keys: &[String]) {
     for key in keys {
         if let Err(error) = storage.delete(key).await {
             tracing::error!(%error, %key, "Failed to remove message attachment after request failure");
         }
     }
-}
-
-fn multipart_error(error: axum::extract::multipart::MultipartError) -> ApiError {
-    tracing::warn!(%error, "Invalid message attachment upload");
-    ApiError::bad_request("Invalid message attachment upload")
-}
-
-fn attachment_storage_error(error: anyhow::Error) -> ApiError {
-    tracing::error!(%error, "Message attachment storage error");
-    ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Attachment storage is unavailable",
-    )
 }
 
 fn validate_attachment_content(content: &str) -> ApiResult<String> {

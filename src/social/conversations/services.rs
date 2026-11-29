@@ -22,10 +22,11 @@ use crate::{
     common::{ApiError, ApiResult},
     rooms::calls::services::{LiveCallResponse, live_calls_for_conversations},
     schema::{conversation_hidden_states, conversation_members, conversations},
-    social::groups::models::GroupAccessPolicy,
+    social::groups::services::GroupAccessPolicy,
 };
 
-#[derive(Debug, Clone, Copy, Serialize)]
+/// A conversation is a group or a direct conversation, stored in `conversations.kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ConversationKind {
     Group,
@@ -39,6 +40,11 @@ impl ConversationKind {
             "direct" => Some(Self::Direct),
             _ => None,
         }
+    }
+
+    /// The kind of a stored conversation, or `None` for an unknown `conversations.kind` value.
+    pub(crate) fn of(conversation: &Conversation) -> Option<Self> {
+        Self::from_db_value(&conversation.kind)
     }
 }
 
@@ -258,13 +264,10 @@ pub(crate) async fn authorize_conversation_access(
         .select(Conversation::as_select())
         .first(conn)
         .await
-        .map_err(|error| match error {
-            diesel::result::Error::NotFound => ApiError::not_found("Conversation not found"),
-            error => error.into(),
-        })?;
+        .map_err(ApiError::when_not_found("Conversation not found"))?;
 
-    match conversation.kind.as_str() {
-        "group" => {
+    match ConversationKind::of(&conversation) {
+        Some(ConversationKind::Group) => {
             let is_member = conversation_members::table
                 .filter(conversation_members::conversation_id.eq(conversation_id))
                 .filter(conversation_members::user_id.eq(user_id))
@@ -279,14 +282,14 @@ pub(crate) async fn authorize_conversation_access(
                 Err(ApiError::forbidden("Conversation access denied"))
             }
         }
-        "direct"
+        Some(ConversationKind::Direct)
             if conversation.direct_user_low_id == Some(user_id)
                 || conversation.direct_user_high_id == Some(user_id) =>
         {
             Ok(())
         }
-        "direct" => Err(ApiError::forbidden("Conversation access denied")),
-        _ => Err(ApiError::internal("invalid conversation kind")),
+        Some(ConversationKind::Direct) => Err(ApiError::forbidden("Conversation access denied")),
+        None => Err(ApiError::internal("invalid conversation kind")),
     }
 }
 

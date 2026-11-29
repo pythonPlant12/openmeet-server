@@ -17,6 +17,7 @@ use uuid::Uuid;
 use super::{
     models::{Friendship, NewFriendship},
     serializers::{CreateFriendRequest, FriendRequestItem, FriendSummary, FriendsResponse},
+    services::{FRIENDSHIP_ACCEPTED, FRIENDSHIP_PENDING},
 };
 use crate::{
     AppState,
@@ -33,7 +34,7 @@ use crate::{
             models::UserPresence,
             services::{Relationship, visible_presence},
         },
-        users::{models::UserStatus, services::user_avatar_url},
+        users::services::{UserStatus, user_avatar_url},
     },
 };
 
@@ -98,7 +99,7 @@ pub(super) async fn list_friends(
         };
         user.friendship_id = Some(relationship.id);
 
-        if relationship.status == "accepted" {
+        if relationship.status == FRIENDSHIP_ACCEPTED {
             if let Some(presence) = status.and_then(|status| {
                 visible_presence(
                     related_id,
@@ -181,12 +182,12 @@ pub(super) async fn create_friend_request(
         .await
         .optional()?;
     if let Some(existing) = existing {
-        let message = if existing.status == "accepted" {
+        let message = if existing.status == FRIENDSHIP_ACCEPTED {
             "Already friends"
         } else {
             "Friend request already pending"
         };
-        return Err(ApiError::new(StatusCode::CONFLICT, message));
+        return Err(ApiError::conflict(message));
     }
 
     conn.transaction(async move |conn| {
@@ -211,7 +212,7 @@ pub(super) async fn create_friend_request(
     .map_err(|error| match error {
         // Both users sent a request at the same time.
         DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _) => {
-            ApiError::new(StatusCode::CONFLICT, "Friend request already pending")
+            ApiError::conflict("Friend request already pending")
         }
         DieselError::DatabaseError(DatabaseErrorKind::CheckViolation, _) => {
             ApiError::bad_request("Invalid friend request")
@@ -239,19 +240,16 @@ pub(super) async fn accept_friend_request(
         friendships::table
             .filter(friendships::id.eq(friendship_id))
             .filter(friendships::addressee_id.eq(user.id()))
-            .filter(friendships::status.eq("pending")),
+            .filter(friendships::status.eq(FRIENDSHIP_PENDING)),
     )
     .set((
-        friendships::status.eq("accepted"),
+        friendships::status.eq(FRIENDSHIP_ACCEPTED),
         friendships::updated_at.eq(Utc::now()),
     ))
     .returning(Friendship::as_returning())
     .get_result(&mut conn)
     .await
-    .map_err(|error| match error {
-        DieselError::NotFound => ApiError::not_found("Friend request not found"),
-        error => error.into(),
-    })?;
+    .map_err(ApiError::when_not_found("Friend request not found"))?;
     state.social_events.publish(
         [friendship.requester_id, friendship.addressee_id],
         SocialResource::Friends,
@@ -281,7 +279,7 @@ pub(super) async fn delete_friendship(
             .returning(Friendship::as_returning())
             .get_result(conn)
             .await?;
-            if friendship.status == "accepted" {
+            if friendship.status == FRIENDSHIP_ACCEPTED {
                 create_notification(
                     conn,
                     other_user(&friendship, user_id),
@@ -302,17 +300,14 @@ pub(super) async fn delete_friendship(
             Ok(friendship)
         })
         .await
-        .map_err(|error| match error {
-            DieselError::NotFound => ApiError::not_found("Friendship not found"),
-            error => error.into(),
-        })?;
+        .map_err(ApiError::when_not_found("Friendship not found"))?;
 
     tracing::debug!(friendship_id = %friendship.id, user_id = %user_id, "Friendship removed");
     state.social_events.publish(
         [friendship.requester_id, friendship.addressee_id],
         SocialResource::Friends,
     );
-    if friendship.status == "accepted" {
+    if friendship.status == FRIENDSHIP_ACCEPTED {
         state.social_events.publish(
             [other_user(&friendship, user_id)],
             SocialResource::Notifications,

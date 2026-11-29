@@ -1,21 +1,22 @@
 //! Who may see, join, and run a group: loading a group, members' roles, admin checks, and the admission
 //! rules of each access policy. Groups and their invitations both apply them.
 
-use axum::http::StatusCode;
 use diesel::{dsl::exists, prelude::*};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::{
-    codes::normalize_group_code, models::GroupAccessPolicy, services::verify_group_password,
+    codes::normalize_group_code,
+    services::{GroupAccessPolicy, verify_group_password},
 };
 use crate::{
     AppState,
     common::{ApiError, ApiResult},
     schema::{conversation_members, conversations, friendships},
     social::{
-        conversations::models::Conversation, events::services::SocialResource,
-        friends::services::are_friends,
+        conversations::models::Conversation,
+        events::services::SocialResource,
+        friends::services::{FRIENDSHIP_ACCEPTED, are_friends},
     },
 };
 
@@ -200,8 +201,7 @@ pub(super) async fn authorize_admin_addition(
 ) -> ApiResult<()> {
     match group_policy(group)? {
         GroupAccessPolicy::Open => Ok(()),
-        GroupAccessPolicy::Password => Err(ApiError::new(
-            StatusCode::CONFLICT,
+        GroupAccessPolicy::Password => Err(ApiError::conflict(
             "Password-protected groups require an invitation",
         )),
         policy => authorize_friendship_policy(conn, group, policy, candidate_id).await,
@@ -243,7 +243,7 @@ async fn is_friends_with_any_member(
         .select(conversation_members::user_id);
     diesel::select(exists(
         friendships::table
-            .filter(friendships::status.eq("accepted"))
+            .filter(friendships::status.eq(FRIENDSHIP_ACCEPTED))
             .filter(
                 friendships::requester_id
                     .eq(candidate_id)

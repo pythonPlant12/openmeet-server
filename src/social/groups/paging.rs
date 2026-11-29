@@ -1,12 +1,8 @@
-//! Paging and the search-text rule that the group search, member, and candidate lists share.
+//! The paging that the group search, member, and candidate lists share.
 
 use crate::common::{ApiError, ApiResult};
 
 pub(super) const GROUP_PAGE_SIZE: i64 = 50;
-
-pub(super) fn invalid_search_query() -> ApiError {
-    ApiError::bad_request("Query must be 2 to 80 characters")
-}
 
 pub(super) fn validated_page_offset(offset: Option<i64>) -> ApiResult<i64> {
     match offset.unwrap_or(0) {

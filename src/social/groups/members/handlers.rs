@@ -38,17 +38,12 @@ use crate::{
                 load_group, load_group_for_update, publish_group_update, require_group_admin,
                 require_group_admin_for_update,
             },
-            paging::{
-                GROUP_PAGE_SIZE, invalid_search_query, next_page_offset, validated_page_offset,
-            },
+            paging::{GROUP_PAGE_SIZE, next_page_offset, validated_page_offset},
         },
         presence::services::visible_group_member_presence,
-        users::{
-            models::UserStatus,
-            services::{
-                ensure_user_exists, user_avatar_url, user_search_pattern,
-                validated_user_search_query,
-            },
+        users::services::{
+            UserStatus, ensure_user_exists, user_avatar_url, user_search_pattern,
+            validated_user_search_query,
         },
     },
 };
@@ -137,7 +132,7 @@ pub(super) async fn list_group_candidates(
 ) -> ApiResult<Json<GroupCandidatesPage>> {
     let user_id = user.id();
     let offset = validated_page_offset(request.offset)?;
-    let query = validated_user_search_query(&request.query).ok_or_else(invalid_search_query)?;
+    let query = validated_user_search_query(&request.query)?;
     let mut conn = state.pool.get().await?;
     let group = require_group_admin(&mut conn, group_id, user_id).await?;
     let policy = group_policy(&group)?;
@@ -287,8 +282,7 @@ pub(super) async fn leave_group(
                     .await?
                     .is_none()
             {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
+                return Err(ApiError::conflict(
                     "You are the only member. Remove the group instead.",
                 ));
             }

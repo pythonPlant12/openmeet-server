@@ -26,7 +26,7 @@ use openmeet_server::{
     rooms::MeetingRecorder,
     sfu::repository::InMemoryRoomRepository,
     social::SocialEventHub,
-    storage::{AvatarObject, AvatarStorage},
+    storage::{ObjectStorage, StoredObject},
 };
 
 const UNREACHABLE_DATABASE_URL: &str = "postgres://openmeet:openmeet@127.0.0.1:1/openmeet";
@@ -35,15 +35,15 @@ const ALLOWED_ORIGIN: &str = "http://localhost:5174";
 const REQUEST_ID: &str = "x-request-id";
 const INTERNAL_SERVER_ERROR: &str = "Internal server error";
 
-struct FakeAvatarStorage;
+struct FakeObjectStorage;
 
 #[async_trait]
-impl AvatarStorage for FakeAvatarStorage {
+impl ObjectStorage for FakeObjectStorage {
     async fn upload(&self, _key: &str, _content_type: &str, _bytes: Vec<u8>) -> anyhow::Result<()> {
         Ok(())
     }
 
-    async fn download(&self, _key: &str) -> anyhow::Result<AvatarObject> {
+    async fn download(&self, _key: &str) -> anyhow::Result<StoredObject> {
         anyhow::bail!("no avatars in the router contract test")
     }
 
@@ -67,7 +67,7 @@ fn test_router() -> Router {
         room_repo: Arc::new(InMemoryRoomRepository::new()),
         metrics_handle: PrometheusBuilder::new().build_recorder().handle(),
         enforce_room_access: false,
-        avatar_storage: Arc::new(FakeAvatarStorage),
+        object_storage: Arc::new(FakeObjectStorage),
         social_events,
         meeting_recorder,
     })

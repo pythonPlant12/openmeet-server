@@ -16,14 +16,14 @@ use uuid::Uuid;
 use super::{
     deletion::delete_account,
     serializers::{ManagedUserResponse, UpdateUserRequest, UsersPage, UsersQuery},
-    services::user_search_pattern,
+    services::{user_not_found, user_search_pattern},
 };
 use crate::{
     AppState,
     auth::{
         self, AdminUser,
         models::DELETED_USER_ID,
-        permissions::{models::Permission, services::role_permission_keys},
+        permissions::services::{Permission, role_permission_keys},
     },
     common::{ApiError, ApiResult},
     schema::{roles, user_presence, users},
@@ -219,7 +219,7 @@ async fn managed_user_role(conn: &mut AsyncPgConnection, user_id: Uuid) -> ApiRe
         .first(conn)
         .await
         .optional()?
-        .ok_or_else(|| ApiError::not_found("User not found"))
+        .ok_or_else(user_not_found)
 }
 
 async fn load_user(

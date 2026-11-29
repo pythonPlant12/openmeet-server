@@ -3,9 +3,9 @@
 //! member, as when an owner leaves. Its messages and calls in the remaining groups move to the placeholder
 //! account, so other members keep their history.
 //!
-//! Owners that have moved to the feature layout delete their rows through their `delete_user_data`
-//! service; conversations also passes on the user's groups and deletes the conversations that end with
-//! the account. Calls revoke the rooms of the conversations that end.
+//! Each table owner deletes its rows through its `delete_user_data` service. Conversations also passes on
+//! the user's groups and deletes the conversations that end with the account. Calls revoke the rooms of
+//! the conversations that end and report the calls the user leaves in the remaining groups.
 
 use std::collections::HashSet;
 
@@ -13,11 +13,11 @@ use diesel::prelude::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
-use super::avatars::delete_avatar;
+use super::{avatars::delete_avatar, services::user_not_found};
 use crate::{
     AppState,
     auth::{self, models::DELETED_USER_ID},
-    common::{ApiError, ApiResult},
+    common::ApiResult,
     rooms::{
         calls::{
             self,
@@ -25,7 +25,7 @@ use crate::{
         },
         history, meetings,
     },
-    schema::{call_session_members, call_sessions, users},
+    schema::users,
     social::{
         conversations, events::services::SocialResource, friends, groups::invitations, messages,
         notifications, presence,
@@ -71,12 +71,12 @@ pub(super) async fn delete_account(state: &AppState, user_id: Uuid) -> ApiResult
         .social_events
         .publish(deleted.friend_ids, SocialResource::Friends);
     for avatar_key in deleted.avatar_keys {
-        if let Err(error) = delete_avatar(state.avatar_storage.as_ref(), &avatar_key).await {
+        if let Err(error) = delete_avatar(state.object_storage.as_ref(), &avatar_key).await {
             tracing::warn!(%error, %user_id, %avatar_key, "Failed to remove deleted account avatar");
         }
     }
     for attachment_key in deleted.attachment_keys {
-        if let Err(error) = state.avatar_storage.delete(&attachment_key).await {
+        if let Err(error) = state.object_storage.delete(&attachment_key).await {
             tracing::warn!(%error, %user_id, %attachment_key, "Failed to remove deleted account attachment");
         }
     }
@@ -113,27 +113,10 @@ async fn delete_account_rows(
     let released = conversations::services::release_user_conversations(conn, user_id).await?;
     deleted.conversation_recipients = released.recipients;
     delete_conversations(conn, &released.ended, &mut deleted).await?;
-    let kept = released.kept_groups;
 
-    // Expired calls can still hold SFU peers until every participant leaves.
-    let (left_call_ids, left_room_ids): (Vec<Uuid>, Vec<String>) = call_sessions::table
-        .inner_join(call_session_members::table)
-        .filter(call_sessions::conversation_id.eq_any(&kept))
-        .filter(call_sessions::status.eq_any(["active", "expired"]))
-        .filter(call_session_members::user_id.eq(user_id))
-        .select((call_sessions::id, call_sessions::sfu_room_id))
-        .load::<(Uuid, String)>(conn)
-        .await?
-        .into_iter()
-        .unzip();
-    deleted.left_room_ids = left_room_ids;
-    deleted.call_recipients.extend(
-        call_session_members::table
-            .filter(call_session_members::call_session_id.eq_any(&left_call_ids))
-            .select(call_session_members::user_id)
-            .load::<Uuid>(conn)
-            .await?,
-    );
+    let left = calls::services::user_call_rooms(conn, &released.kept_groups, user_id).await?;
+    deleted.left_room_ids = left.room_ids;
+    deleted.call_recipients.extend(left.member_ids);
 
     messages::services::delete_user_data(conn, user_id).await?;
     calls::services::delete_user_data(conn, user_id).await?;
@@ -155,19 +138,9 @@ async fn delete_conversations(
     if conversation_ids.is_empty() {
         return Ok(());
     }
-    deleted.call_recipients.extend(
-        call_session_members::table
-            .inner_join(call_sessions::table)
-            .filter(call_sessions::conversation_id.eq_any(conversation_ids))
-            .select(call_session_members::user_id)
-            .load::<Uuid>(conn)
-            .await?,
-    );
-    deleted.revoked_room_ids = call_sessions::table
-        .filter(call_sessions::conversation_id.eq_any(conversation_ids))
-        .select(call_sessions::sfu_room_id)
-        .load(conn)
-        .await?;
+    let calls = calls::services::conversation_call_rooms(conn, conversation_ids).await?;
+    deleted.call_recipients.extend(calls.member_ids);
+    deleted.revoked_room_ids = calls.room_ids;
     deleted.attachment_keys =
         messages::services::attachment_keys_in_conversations(conn, conversation_ids).await?;
     calls::services::revoke_sfu_rooms(conn, &deleted.revoked_room_ids).await?;
@@ -175,8 +148,4 @@ async fn delete_conversations(
         .avatar_keys
         .extend(conversations::services::delete_conversations(conn, conversation_ids).await?);
     Ok(())
-}
-
-fn user_not_found() -> ApiError {
-    ApiError::not_found("User not found")
 }

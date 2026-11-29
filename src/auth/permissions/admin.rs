@@ -14,9 +14,8 @@ use diesel::{dsl::count_star, prelude::*};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 
 use super::{
-    models::Permission,
     serializers::{CreateRoleRequest, PermissionResponse, RoleResponse, UpdateRoleRequest},
-    services::role_permission_keys,
+    services::{Permission, role_permission_keys},
 };
 use crate::{
     AppState,
@@ -98,13 +97,9 @@ async fn create_role(
         replace_permissions(conn, &role_name, &permissions).await
     })
     .await
-    .map_err(|error| match error {
-        diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::UniqueViolation,
-            _,
-        ) => ApiError::new(StatusCode::CONFLICT, "A role with this name already exists"),
-        error => error.into(),
-    })?;
+    .map_err(ApiError::when_unique_violation(
+        "A role with this name already exists",
+    ))?;
     tracing::info!(admin_id = %admin.id(), role = %name, "Admin created role");
 
     let role = load_role(&mut conn, &name).await?;
@@ -199,10 +194,9 @@ async fn delete_role(
         .get_result(&mut conn)
         .await?;
     if assigned > 0 {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            format!("Move the {assigned} users with this role to another role first"),
-        ));
+        return Err(ApiError::conflict(format!(
+            "Move the {assigned} users with this role to another role first"
+        )));
     }
 
     // users.role restricts deletes, so a user assigned after the count above makes this fail safely.
@@ -213,7 +207,7 @@ async fn delete_role(
             diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::ForeignKeyViolation,
                 _,
-            ) => ApiError::new(StatusCode::CONFLICT, "Users still have this role"),
+            ) => ApiError::conflict("Users still have this role"),
             error => error.into(),
         })?;
     tracing::info!(admin_id = %admin.id(), role = %name, "Admin deleted role");

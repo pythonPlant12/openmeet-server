@@ -1,6 +1,5 @@
 use chrono::NaiveDateTime;
 use diesel::prelude::*;
-use serde::Serialize;
 use uuid::Uuid;
 
 use crate::schema::{refresh_tokens, users};
@@ -10,7 +9,7 @@ use crate::schema::{refresh_tokens, users};
 pub(crate) const DELETED_USER_ID: Uuid = Uuid::nil();
 
 // User - maps to a row in `users` table
-#[derive(Debug, Queryable, Selectable, Serialize)]
+#[derive(Debug, Queryable, Selectable)]
 #[diesel(table_name = users)]
 #[diesel(check_for_backend(diesel::pg::Pg))]
 pub(crate) struct User {
@@ -19,13 +18,11 @@ pub(crate) struct User {
     pub(crate) name: String,
     pub(crate) nickname: String,
     pub(crate) avatar_key: Option<String>,
-    #[serde(skip_serializing)]
     pub(crate) password_hash: String,
     pub(crate) role: String,
     pub(crate) status: String,
     pub(crate) status_message: String,
     pub(crate) created_at: NaiveDateTime,
-    pub(crate) updated_at: NaiveDateTime,
 }
 
 // NewUser - for inserting (DB generates id/timestamps)

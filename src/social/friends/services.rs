@@ -6,6 +6,11 @@ use uuid::Uuid;
 
 use crate::schema::friendships;
 
+/// `friendships.status` of a friendship that both users accepted.
+pub(crate) const FRIENDSHIP_ACCEPTED: &str = "accepted";
+/// `friendships.status` of a friend request that waits for an answer.
+pub(crate) const FRIENDSHIP_PENDING: &str = "pending";
+
 /// Whether the two users are friends. A pending request does not count.
 pub(crate) async fn are_friends(
     conn: &mut AsyncPgConnection,
@@ -13,7 +18,7 @@ pub(crate) async fn are_friends(
     second_user_id: Uuid,
 ) -> QueryResult<bool> {
     friendships::table
-        .filter(friendships::status.eq("accepted"))
+        .filter(friendships::status.eq(FRIENDSHIP_ACCEPTED))
         .filter(
             friendships::requester_id
                 .eq(first_user_id)
@@ -35,7 +40,7 @@ pub(crate) async fn accepted_friend_ids(
     user_id: Uuid,
 ) -> QueryResult<Vec<Uuid>> {
     let pairs = friendships::table
-        .filter(friendships::status.eq("accepted"))
+        .filter(friendships::status.eq(FRIENDSHIP_ACCEPTED))
         .filter(
             friendships::requester_id
                 .eq(user_id)

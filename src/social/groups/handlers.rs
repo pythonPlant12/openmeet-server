@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use axum::{
     Json,
     extract::{Multipart, Path, Query, State},
@@ -23,21 +21,27 @@ use super::{
         publish_group_update, require_group_admin, require_group_admin_for_update,
     },
     codes::group_code_from_uuid,
-    models::GroupAccessPolicy,
-    paging::{GROUP_PAGE_SIZE, invalid_search_query, next_page_offset, validated_page_offset},
+    paging::{GROUP_PAGE_SIZE, next_page_offset, validated_page_offset},
     serializers::{
         CreateGroupRequest, GroupCodeInfoRequest, GroupInfoResponse, GroupSearchPage,
         GroupSearchQuery, GroupSearchResult, JoinGroupByCodeRequest, JoinGroupRequest,
         UpdateGroupPolicyRequest, UpdateGroupRequest,
     },
-    services::{hash_group_password, verify_group_password},
+    services::{GroupAccessPolicy, hash_group_password, verify_group_password},
+    validation::{
+        can_delete_group, can_join_group, validate_group_title, validate_group_update_request,
+        validate_initial_member_friendships, validate_initial_member_ids,
+        validate_password_for_policy,
+    },
 };
 use crate::{
     AppState,
     auth::CurrentUser,
     common::{ApiError, ApiResult},
-    rooms::calls::services::{revoke_and_close_sfu_rooms, revoke_sfu_rooms},
-    schema::{call_session_members, call_sessions, conversation_members, friendships},
+    rooms::calls::services::{
+        conversation_call_rooms, revoke_and_close_sfu_rooms, revoke_sfu_rooms,
+    },
+    schema::conversation_members,
     social::{
         conversations::{
             models::{Conversation, NewConversation},
@@ -155,8 +159,7 @@ pub(super) async fn search_groups(
 ) -> ApiResult<Json<GroupSearchPage>> {
     let offset = validated_page_offset(request.offset)?;
     // Group codes are shown with a leading #, so a pasted code matches too.
-    let query = validated_user_search_query(request.query.trim().trim_start_matches('#'))
-        .ok_or_else(invalid_search_query)?;
+    let query = validated_user_search_query(request.query.trim().trim_start_matches('#'))?;
     let mut conn = state.pool.get().await?;
 
     let mut groups: Vec<GroupSearchRow> = sql_query(
@@ -482,25 +485,14 @@ pub(super) async fn delete_group(
                 return Err(ApiError::forbidden("Group admin access is required"));
             }
             let member_ids = group_member_ids(conn, group_id).await?;
-            let call_recipients = call_session_members::table
-                .inner_join(call_sessions::table)
-                .filter(call_sessions::conversation_id.eq(group_id))
-                .select(call_session_members::user_id)
-                .distinct()
-                .load::<Uuid>(conn)
-                .await?;
-            let sfu_room_ids = call_sessions::table
-                .filter(call_sessions::conversation_id.eq(group_id))
-                .select(call_sessions::sfu_room_id)
-                .load::<String>(conn)
-                .await?;
+            let calls = conversation_call_rooms(conn, &[group_id]).await?;
             let attachment_keys = attachment_keys_in_conversations(conn, &[group_id]).await?;
-            revoke_sfu_rooms(conn, &sfu_room_ids).await?;
+            revoke_sfu_rooms(conn, &calls.room_ids).await?;
             delete_conversations(conn, &[group_id]).await?;
             Ok(DeletedGroup {
                 member_ids,
-                call_recipients,
-                sfu_room_ids,
+                call_recipients: calls.member_ids,
+                sfu_room_ids: calls.room_ids,
                 avatar_key: group.avatar_key,
                 attachment_keys,
             })
@@ -515,12 +507,12 @@ pub(super) async fn delete_group(
         .social_events
         .publish(deleted.call_recipients, SocialResource::Calls);
     if let Some(avatar_key) = deleted.avatar_key
-        && let Err(error) = delete_avatar(state.avatar_storage.as_ref(), &avatar_key).await
+        && let Err(error) = delete_avatar(state.object_storage.as_ref(), &avatar_key).await
     {
         tracing::warn!(%error, %group_id, %avatar_key, "Failed to remove deleted group avatar");
     }
     for attachment_key in deleted.attachment_keys {
-        if let Err(error) = state.avatar_storage.delete(&attachment_key).await {
+        if let Err(error) = state.object_storage.delete(&attachment_key).await {
             tracing::warn!(%error, %group_id, %attachment_key, "Failed to remove deleted group attachment");
         }
     }
@@ -548,7 +540,7 @@ pub(super) async fn get_group_avatar(
         .avatar_key
         .ok_or_else(|| ApiError::not_found("Avatar not found"))?;
     avatar_response(
-        state.avatar_storage.as_ref(),
+        state.object_storage.as_ref(),
         &headers,
         &avatar_key,
         query.size,
@@ -575,7 +567,7 @@ pub(super) async fn remove_group_avatar(
         })
         .await?;
     if let Some(avatar_key) = avatar_key {
-        if let Err(error) = delete_avatar(state.avatar_storage.as_ref(), &avatar_key).await {
+        if let Err(error) = delete_avatar(state.object_storage.as_ref(), &avatar_key).await {
             tracing::warn!(%error, %group_id, %avatar_key, "Failed to remove deleted group avatar");
         }
         publish_group_update(&state, &mut conn, group_id, &[]).await;
@@ -602,7 +594,7 @@ pub(super) async fn upload_group_avatar(
         avatar.extension
     );
     store_avatar(
-        state.avatar_storage.as_ref(),
+        state.object_storage.as_ref(),
         &key,
         &avatar.content_type,
         avatar.bytes,
@@ -628,7 +620,7 @@ pub(super) async fn upload_group_avatar(
     let (mut conn, (updated, role, previous_avatar_key)) = match update_result {
         Ok(updated) => updated,
         Err(error) => {
-            if let Err(delete_error) = delete_avatar(state.avatar_storage.as_ref(), &key).await {
+            if let Err(delete_error) = delete_avatar(state.object_storage.as_ref(), &key).await {
                 tracing::error!(%delete_error, avatar_key = %key, "Failed to remove orphaned group avatar");
             }
             return Err(error);
@@ -638,285 +630,11 @@ pub(super) async fn upload_group_avatar(
     if let Some(previous_key) = previous_avatar_key
         .as_deref()
         .filter(|previous| *previous != key.as_str())
-        && let Err(error) = delete_avatar(state.avatar_storage.as_ref(), previous_key).await
+        && let Err(error) = delete_avatar(state.object_storage.as_ref(), previous_key).await
     {
         tracing::warn!(%error, avatar_key = %previous_key, "Failed to remove replaced group avatar");
     }
     publish_group_update(&state, &mut conn, group_id, &[]).await;
 
     Ok(Json(conversation_response(&updated, user_id, Some(role))?))
-}
-
-async fn validate_initial_member_friendships(
-    conn: &mut AsyncPgConnection,
-    creator_id: Uuid,
-    member_ids: &[Uuid],
-    access_policy: GroupAccessPolicy,
-) -> ApiResult<()> {
-    let required_pairs = required_initial_friendship_pairs(creator_id, member_ids, access_policy);
-    if required_pairs.is_empty() {
-        return Ok(());
-    }
-
-    let mut participant_ids = member_ids.to_vec();
-    participant_ids.push(creator_id);
-    let accepted_pairs = friendships::table
-        .filter(friendships::status.eq("accepted"))
-        .filter(friendships::requester_id.eq_any(&participant_ids))
-        .filter(friendships::addressee_id.eq_any(&participant_ids))
-        .select((friendships::requester_id, friendships::addressee_id))
-        .load::<(Uuid, Uuid)>(conn)
-        .await?
-        .into_iter()
-        .map(|(first, second)| canonical_user_pair(first, second))
-        .collect::<HashSet<_>>();
-
-    if required_pairs
-        .iter()
-        .all(|pair| accepted_pairs.contains(pair))
-    {
-        return Ok(());
-    }
-
-    Err(ApiError::forbidden(
-        if access_policy == GroupAccessPolicy::FriendsOnly {
-            "Friends-only groups require friendship with every member"
-        } else {
-            "Initial group members must be accepted friends"
-        },
-    ))
-}
-
-fn required_initial_friendship_pairs(
-    creator_id: Uuid,
-    member_ids: &[Uuid],
-    access_policy: GroupAccessPolicy,
-) -> HashSet<(Uuid, Uuid)> {
-    let mut pairs = member_ids
-        .iter()
-        .map(|member_id| canonical_user_pair(creator_id, *member_id))
-        .collect::<HashSet<_>>();
-    if access_policy == GroupAccessPolicy::FriendsOnly {
-        for (index, member_id) in member_ids.iter().enumerate() {
-            pairs.extend(
-                member_ids[index + 1..]
-                    .iter()
-                    .map(|other_id| canonical_user_pair(*member_id, *other_id)),
-            );
-        }
-    }
-    pairs
-}
-
-fn canonical_user_pair(first: Uuid, second: Uuid) -> (Uuid, Uuid) {
-    if first < second {
-        (first, second)
-    } else {
-        (second, first)
-    }
-}
-
-fn validate_initial_member_ids(creator_id: Uuid, member_ids: Vec<Uuid>) -> ApiResult<Vec<Uuid>> {
-    if member_ids.len() > 100 {
-        return Err(ApiError::bad_request(
-            "Groups may include at most 100 initial members",
-        ));
-    }
-    let mut unique_ids = HashSet::with_capacity(member_ids.len());
-    for member_id in &member_ids {
-        if *member_id == creator_id {
-            return Err(ApiError::bad_request(
-                "The group creator cannot be an initial member",
-            ));
-        }
-        if !unique_ids.insert(*member_id) {
-            return Err(ApiError::bad_request(
-                "Initial group members must be unique",
-            ));
-        }
-    }
-    Ok(member_ids)
-}
-
-fn validate_group_update_request(
-    current_policy: GroupAccessPolicy,
-    requested_policy: Option<GroupAccessPolicy>,
-    password_supplied: bool,
-) -> ApiResult<GroupAccessPolicy> {
-    let policy = requested_policy.unwrap_or(current_policy);
-    if policy == GroupAccessPolicy::Password {
-        if current_policy != GroupAccessPolicy::Password && !password_supplied {
-            return Err(ApiError::bad_request(
-                "Group passwords must contain 8 to 256 characters",
-            ));
-        }
-    } else if password_supplied {
-        return Err(ApiError::bad_request(
-            "Only password groups may include a password",
-        ));
-    }
-    Ok(policy)
-}
-
-fn can_delete_group(role: &str) -> bool {
-    matches!(role, "creator" | "admin")
-}
-
-fn can_join_group(is_member: bool) -> bool {
-    !is_member
-}
-
-fn validate_group_title(title: &str) -> ApiResult<String> {
-    let title = title.trim();
-    if title.is_empty() || title.len() > 128 {
-        return Err(ApiError::bad_request(
-            "Group title must contain 1 to 128 characters",
-        ));
-    }
-    Ok(title.to_string())
-}
-
-fn validate_password_for_policy(
-    policy: GroupAccessPolicy,
-    password: Option<&str>,
-) -> ApiResult<()> {
-    match (policy, password) {
-        (GroupAccessPolicy::Password, Some(password)) if (8..=256).contains(&password.len()) => {
-            Ok(())
-        }
-        (GroupAccessPolicy::Password, _) => Err(ApiError::bad_request(
-            "Group passwords must contain 8 to 256 characters",
-        )),
-        (_, None) => Ok(()),
-        _ => Err(ApiError::bad_request(
-            "Only password groups may include a password",
-        )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        GroupAccessPolicy, can_delete_group, can_join_group, required_initial_friendship_pairs,
-        validate_group_title, validate_group_update_request, validate_initial_member_ids,
-        validate_password_for_policy,
-    };
-    use uuid::Uuid;
-
-    #[test]
-    fn validates_initial_group_members() {
-        let creator_id = Uuid::new_v4();
-        let member_id = Uuid::new_v4();
-
-        assert_eq!(
-            validate_initial_member_ids(creator_id, vec![member_id]).unwrap(),
-            vec![member_id]
-        );
-        assert!(validate_initial_member_ids(creator_id, vec![creator_id]).is_err());
-        assert!(validate_initial_member_ids(creator_id, vec![member_id, member_id]).is_err());
-        assert!(
-            validate_initial_member_ids(creator_id, (0..101).map(|_| Uuid::new_v4()).collect())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn friends_only_initial_members_require_every_friendship_pair() {
-        let creator_id = Uuid::new_v4();
-        let first_member_id = Uuid::new_v4();
-        let second_member_id = Uuid::new_v4();
-        let member_ids = [first_member_id, second_member_id];
-
-        let friends_only_pairs = required_initial_friendship_pairs(
-            creator_id,
-            &member_ids,
-            GroupAccessPolicy::FriendsOnly,
-        );
-        assert_eq!(friends_only_pairs.len(), 3);
-        assert!(
-            friends_only_pairs.contains(&super::canonical_user_pair(creator_id, first_member_id,))
-        );
-        assert!(
-            friends_only_pairs.contains(&super::canonical_user_pair(creator_id, second_member_id,))
-        );
-        assert!(friends_only_pairs.contains(&super::canonical_user_pair(
-            first_member_id,
-            second_member_id,
-        )));
-
-        for policy in [GroupAccessPolicy::Open, GroupAccessPolicy::Password] {
-            let invitation_pairs =
-                required_initial_friendship_pairs(creator_id, &member_ids, policy);
-            assert_eq!(invitation_pairs.len(), 2);
-            assert!(!invitation_pairs.contains(&super::canonical_user_pair(
-                first_member_id,
-                second_member_id,
-            )));
-        }
-    }
-
-    #[test]
-    fn validates_partial_group_updates() {
-        assert_eq!(
-            validate_group_update_request(GroupAccessPolicy::Open, None, false).unwrap(),
-            GroupAccessPolicy::Open
-        );
-        assert_eq!(
-            validate_group_update_request(GroupAccessPolicy::Password, None, false).unwrap(),
-            GroupAccessPolicy::Password
-        );
-        assert_eq!(
-            validate_group_update_request(
-                GroupAccessPolicy::Password,
-                Some(GroupAccessPolicy::Password),
-                false
-            )
-            .unwrap(),
-            GroupAccessPolicy::Password
-        );
-        assert!(
-            validate_group_update_request(
-                GroupAccessPolicy::Open,
-                Some(GroupAccessPolicy::Password),
-                false
-            )
-            .is_err()
-        );
-        assert!(validate_group_update_request(GroupAccessPolicy::Open, None, true).is_err());
-    }
-
-    #[test]
-    fn allows_creator_and_admin_to_delete_groups() {
-        assert!(can_delete_group("creator"));
-        assert!(can_delete_group("admin"));
-        assert!(!can_delete_group("member"));
-    }
-
-    #[test]
-    fn validates_group_titles() {
-        assert_eq!(validate_group_title("  Team chat  ").unwrap(), "Team chat");
-        assert!(validate_group_title(" ").is_err());
-        assert!(validate_group_title(&"a".repeat(129)).is_err());
-    }
-
-    #[test]
-    fn requires_password_only_for_password_groups() {
-        assert!(
-            validate_password_for_policy(GroupAccessPolicy::Password, Some("password1")).is_ok()
-        );
-        assert!(validate_password_for_policy(GroupAccessPolicy::Password, Some("short")).is_err());
-        assert!(
-            validate_password_for_policy(GroupAccessPolicy::Password, Some(&"a".repeat(257)))
-                .is_err()
-        );
-        assert!(validate_password_for_policy(GroupAccessPolicy::Password, None).is_err());
-        assert!(validate_password_for_policy(GroupAccessPolicy::Open, Some("password1")).is_err());
-        assert!(validate_password_for_policy(GroupAccessPolicy::FriendsOnly, None).is_ok());
-    }
-
-    #[test]
-    fn only_non_members_can_join_a_group() {
-        assert!(can_join_group(false));
-        assert!(!can_join_group(true));
-    }
 }

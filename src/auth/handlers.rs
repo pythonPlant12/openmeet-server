@@ -7,10 +7,7 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use super::{
     CurrentUser, JwtConfig,
     models::{NewRefreshToken, NewUser, User},
-    permissions::{
-        models::Permission,
-        services::{has_permission, require_permission},
-    },
+    permissions::services::{Permission, has_permission, require_permission},
     serializers::{
         AuthResponse, LoginRequest, RefreshRequest, RegisterRequest, TokenResponse, UserResponse,
     },
@@ -50,13 +47,9 @@ pub(super) async fn register(
         .returning(User::as_returning())
         .get_result(&mut conn)
         .await
-        .map_err(|error| match error {
-            diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            ) => ApiError::new(StatusCode::CONFLICT, "Email or nickname already exists"),
-            error => error.into(),
-        })?;
+        .map_err(ApiError::when_unique_violation(
+            "Email or nickname already exists",
+        ))?;
 
     let (access_token, refresh_token) = create_tokens(&state.jwt, &user, &mut conn).await?;
 

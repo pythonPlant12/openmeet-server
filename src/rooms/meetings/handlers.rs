@@ -29,7 +29,7 @@ use crate::{
     auth::{
         CurrentUser,
         models::DELETED_USER_ID,
-        permissions::{models::Permission, services::require_permission},
+        permissions::services::{Permission, require_permission},
     },
     common::{ApiError, ApiResult},
     schema::{
@@ -37,9 +37,11 @@ use crate::{
     },
     social::{
         events::services::SocialResource,
-        groups::{models::GroupAccessPolicy, services::hash_group_password},
+        groups::services::{GroupAccessPolicy, hash_group_password},
         notifications::services::create_notification,
-        users::services::{user_avatar_url, user_search_pattern, validated_user_search_query},
+        users::services::{
+            user_avatar_url, user_not_found, user_search_pattern, validated_user_search_query,
+        },
     },
 };
 
@@ -159,10 +161,7 @@ pub(super) async fn list_invitation_candidates(
     let pattern = if search.is_empty() {
         None
     } else {
-        Some(user_search_pattern(
-            validated_user_search_query(search)
-                .ok_or_else(|| ApiError::bad_request("Query must be 2 to 80 characters"))?,
-        ))
+        Some(user_search_pattern(validated_user_search_query(search)?))
     };
     let (policy, owner_id) = room
         .as_ref()
@@ -260,7 +259,7 @@ pub(super) async fn invite_to_meeting_room(
         .optional()?
         .is_some();
     if !invitee_exists {
-        return Err(ApiError::not_found("User not found"));
+        return Err(user_not_found());
     }
     if let Some(room) = &room {
         let policy = room.policy();

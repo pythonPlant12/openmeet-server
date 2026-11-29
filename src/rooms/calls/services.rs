@@ -1,6 +1,6 @@
 //! Call logic other features call: SFU room authorization for signaling, live calls for the conversation
-//! list, the missed-call condition for badges and history, and the call writes and SFU room revocation
-//! that groups and account deletion need.
+//! list, the missed-call condition for badges and history, and the call reads, call writes, and SFU room
+//! revocation that groups and account deletion need.
 
 use std::collections::{HashMap, HashSet};
 
@@ -250,6 +250,67 @@ pub(crate) async fn revoke_group_call_memberships(
     .await?;
 
     Ok(room_ids)
+}
+
+/// The SFU rooms of some calls and everyone those calls rang.
+#[derive(Debug, Default)]
+pub(crate) struct CallRooms {
+    pub(crate) room_ids: Vec<String>,
+    pub(crate) member_ids: Vec<Uuid>,
+}
+
+/// Every call of the conversations, for a caller that is about to delete them: the rooms to revoke and the
+/// members to tell. The caller has authorized the deletion and runs this inside its transaction.
+pub(crate) async fn conversation_call_rooms(
+    conn: &mut AsyncPgConnection,
+    conversation_ids: &[Uuid],
+) -> QueryResult<CallRooms> {
+    let member_ids = call_session_members::table
+        .inner_join(call_sessions::table)
+        .filter(call_sessions::conversation_id.eq_any(conversation_ids))
+        .select(call_session_members::user_id)
+        .distinct()
+        .load(conn)
+        .await?;
+    let room_ids = call_sessions::table
+        .filter(call_sessions::conversation_id.eq_any(conversation_ids))
+        .select(call_sessions::sfu_room_id)
+        .load(conn)
+        .await?;
+    Ok(CallRooms {
+        room_ids,
+        member_ids,
+    })
+}
+
+/// The calls in the conversations that the user is a member of and that can still hold SFU peers, active
+/// or expired, with every member of those calls. Account deletion uses it for the groups that remain, where
+/// only the deleted user leaves. The caller has authorized the deletion.
+pub(crate) async fn user_call_rooms(
+    conn: &mut AsyncPgConnection,
+    conversation_ids: &[Uuid],
+    user_id: Uuid,
+) -> QueryResult<CallRooms> {
+    // Expired calls can still hold SFU peers until every participant leaves.
+    let (call_ids, room_ids): (Vec<Uuid>, Vec<String>) = call_sessions::table
+        .inner_join(call_session_members::table)
+        .filter(call_sessions::conversation_id.eq_any(conversation_ids))
+        .filter(call_sessions::status.eq_any(["active", "expired"]))
+        .filter(call_session_members::user_id.eq(user_id))
+        .select((call_sessions::id, call_sessions::sfu_room_id))
+        .load::<(Uuid, String)>(conn)
+        .await?
+        .into_iter()
+        .unzip();
+    let member_ids = call_session_members::table
+        .filter(call_session_members::call_session_id.eq_any(&call_ids))
+        .select(call_session_members::user_id)
+        .load(conn)
+        .await?;
+    Ok(CallRooms {
+        room_ids,
+        member_ids,
+    })
 }
 
 /// Records the SFU rooms of a deleted conversation's calls as revoked, so signaling never admits anyone to

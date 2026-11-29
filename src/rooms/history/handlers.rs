@@ -32,7 +32,7 @@ use crate::{
     social::{
         events::services::SocialResource,
         presence::services::{Relationship, can_see, visibility_for},
-        users::{models::UserStatus, services::user_avatar_url},
+        users::services::{UserStatus, user_avatar_url},
     },
 };
 

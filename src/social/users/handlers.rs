@@ -5,24 +5,21 @@ use axum::{
     response::Response,
 };
 use chrono::{DateTime, Utc};
-use diesel::{
-    prelude::*,
-    result::{DatabaseErrorKind, Error as DieselError},
-};
+use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::{
-    avatars::{
-        AvatarQuery, avatar_response, delete_avatar, parse_avatar_upload, store_avatar,
-        user_avatar_url,
-    },
-    models::{UserDiscovery, UserStatus},
+    models::UserDiscovery,
     serializers::{
         ProfileRelationship, SearchUsersQuery, UpdateSelfProfileRequest, UserDiscoveryResponse,
         UserProfile,
     },
-    services::{user_search_pattern, validated_user_search_query},
+    services::{
+        AvatarQuery, USER_NOT_FOUND, UserStatus, avatar_response, delete_avatar,
+        parse_avatar_upload, store_avatar, user_avatar_url, user_search_pattern,
+        validated_user_search_query,
+    },
 };
 use crate::{
     AppState,
@@ -46,8 +43,7 @@ pub(super) async fn search_users(
     user: CurrentUser,
     Query(query): Query<SearchUsersQuery>,
 ) -> ApiResult<Json<Vec<UserDiscoveryResponse>>> {
-    let query = validated_user_search_query(&query.query)
-        .ok_or_else(|| ApiError::bad_request("Query must be 2 to 80 characters"))?;
+    let query = validated_user_search_query(&query.query)?;
     let pattern = user_search_pattern(query);
     let mut conn = state.pool.get().await?;
 
@@ -95,7 +91,7 @@ pub(super) async fn get_user_profile(
         .select(User::as_select())
         .first(&mut conn)
         .await
-        .map_err(user_not_found)?;
+        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
     let relationship = if user_id == target_user_id {
         ProfileRelationship::Owner
     } else if friends::services::are_friends(&mut conn, user_id, target_user_id).await? {
@@ -135,10 +131,10 @@ pub(super) async fn get_user_avatar(
         .select(users::avatar_key)
         .first::<Option<String>>(&mut conn)
         .await
-        .map_err(user_not_found)?
+        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?
         .ok_or_else(|| ApiError::not_found("Avatar not found"))?;
     avatar_response(
-        state.avatar_storage.as_ref(),
+        state.object_storage.as_ref(),
         &headers,
         &avatar_key,
         query.size,
@@ -158,7 +154,7 @@ pub(super) async fn get_self_profile(
         .select(User::as_select())
         .first(&mut conn)
         .await
-        .map_err(user_not_found)?;
+        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
     let last_seen_at = last_seen_at(&mut conn, user_id).await?;
 
     Ok(Json(profile_response(
@@ -182,7 +178,7 @@ pub(super) async fn update_self_profile(
         .select(User::as_select())
         .first(&mut conn)
         .await
-        .map_err(user_not_found)?;
+        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
 
     let name = match request.name {
         Some(name) => normalize_name(&name)
@@ -220,12 +216,7 @@ pub(super) async fn update_self_profile(
         .returning(User::as_returning())
         .get_result(&mut conn)
         .await
-        .map_err(|error| match error {
-            DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _) => {
-                ApiError::new(StatusCode::CONFLICT, "Nickname already exists")
-            }
-            error => error.into(),
-        })?;
+        .map_err(ApiError::when_unique_violation("Nickname already exists"))?;
 
     // Friends see this user's name, nickname, and status in their lists, so refresh them.
     match friends::services::accepted_friend_ids(&mut conn, user_id).await {
@@ -259,10 +250,10 @@ pub(super) async fn upload_avatar(
         .select(users::avatar_key)
         .first::<Option<String>>(&mut conn)
         .await
-        .map_err(user_not_found)?;
+        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
     let key = format!("avatars/{user_id}/{}.{}", Uuid::new_v4(), avatar.extension);
     store_avatar(
-        state.avatar_storage.as_ref(),
+        state.object_storage.as_ref(),
         &key,
         &avatar.content_type,
         avatar.bytes,
@@ -281,10 +272,10 @@ pub(super) async fn upload_avatar(
     let user = match update_result {
         Ok(user) => user,
         Err(error) => {
-            if let Err(delete_error) = delete_avatar(state.avatar_storage.as_ref(), &key).await {
+            if let Err(delete_error) = delete_avatar(state.object_storage.as_ref(), &key).await {
                 tracing::error!(%delete_error, avatar_key = %key, "Failed to remove orphaned avatar");
             }
-            return Err(user_not_found(error));
+            return Err(ApiError::when_not_found(USER_NOT_FOUND)(error));
         }
     };
 
@@ -292,7 +283,7 @@ pub(super) async fn upload_avatar(
         .as_deref()
         .filter(|previous| *previous != key.as_str())
     {
-        if let Err(error) = delete_avatar(state.avatar_storage.as_ref(), previous_key).await {
+        if let Err(error) = delete_avatar(state.object_storage.as_ref(), previous_key).await {
             tracing::warn!(%error, avatar_key = %previous_key, "Failed to remove replaced avatar");
         }
     }
@@ -317,7 +308,7 @@ pub(super) async fn remove_avatar(
         .select(users::avatar_key)
         .first::<Option<String>>(&mut conn)
         .await
-        .map_err(user_not_found)?;
+        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
     let Some(avatar_key) = avatar_key else {
         return Ok(StatusCode::NO_CONTENT);
     };
@@ -336,7 +327,7 @@ pub(super) async fn remove_avatar(
     if cleared == 0 {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if let Err(error) = delete_avatar(state.avatar_storage.as_ref(), &avatar_key).await {
+    if let Err(error) = delete_avatar(state.object_storage.as_ref(), &avatar_key).await {
         tracing::warn!(%error, %user_id, %avatar_key, "Failed to remove deleted avatar");
     }
     Ok(StatusCode::NO_CONTENT)
@@ -421,7 +412,7 @@ async fn has_incoming_friend_request(
     requester_id: Uuid,
 ) -> QueryResult<bool> {
     friendships::table
-        .filter(friendships::status.eq("pending"))
+        .filter(friendships::status.eq(friends::services::FRIENDSHIP_PENDING))
         .filter(friendships::requester_id.eq(requester_id))
         .filter(friendships::addressee_id.eq(viewer_id))
         .select(friendships::id)
@@ -443,13 +434,6 @@ fn normalize_status_message(value: &str) -> Option<String> {
     (value.chars().count() <= 255).then(|| value.to_string())
 }
 
-fn user_not_found(error: DieselError) -> ApiError {
-    match error {
-        DieselError::NotFound => ApiError::not_found("User not found"),
-        error => error.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{normalize_name, normalize_status_message, profile_response};
@@ -458,7 +442,7 @@ mod tests {
 
     use crate::{
         auth::{models::User, services::normalize_nickname},
-        social::users::{models::UserStatus, serializers::ProfileRelationship},
+        social::users::{serializers::ProfileRelationship, services::UserStatus},
     };
 
     #[test]
@@ -516,7 +500,6 @@ mod tests {
             status: "away".to_string(),
             status_message: "Working".to_string(),
             created_at: now,
-            updated_at: now,
         }
     }
 }

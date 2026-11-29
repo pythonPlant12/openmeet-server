@@ -31,7 +31,7 @@ use crate::{
                 authorize_group_admission, group_member_role, group_policy, load_group_for_update,
                 publish_group_update, require_group_admin_for_update,
             },
-            models::GroupAccessPolicy,
+            services::GroupAccessPolicy,
         },
         notifications::services::create_notification,
         users::services::ensure_user_exists,
@@ -59,8 +59,7 @@ pub(super) async fn create_group_invitation(
             // Locking the group row serializes invitations, so the pending check below is safe.
             let (group, _) = require_group_admin_for_update(conn, group_id, user_id).await?;
             if group_policy(&group)? != GroupAccessPolicy::Password {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
+                return Err(ApiError::conflict(
                     "Only password-protected groups use invitations",
                 ));
             }
@@ -69,10 +68,7 @@ pub(super) async fn create_group_invitation(
                 .await?
                 .is_some()
             {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "That person is already a member",
-                ));
+                return Err(ApiError::conflict("That person is already a member"));
             }
             if pending_invitation_exists(conn, group_id, invitee_id).await? {
                 return Ok(false);

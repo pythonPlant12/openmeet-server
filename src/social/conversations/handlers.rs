@@ -4,12 +4,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::Utc;
-use diesel::{
-    prelude::*,
-    result::{DatabaseErrorKind, Error as DieselError},
-    sql_query,
-    sql_types::Uuid as SqlUuid,
-};
+use diesel::{prelude::*, sql_query, sql_types::Uuid as SqlUuid};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
@@ -19,8 +14,8 @@ use super::{
         DirectMessageRequestResponse, OpenDirectConversationResponse, RespondToDirectMessageRequest,
     },
     services::{
-        ConversationResponse, authorize_conversation_access, conversation_response, mark_read,
-        user_conversations,
+        ConversationKind, ConversationResponse, authorize_conversation_access,
+        conversation_response, mark_read, user_conversations,
     },
 };
 use crate::{
@@ -63,7 +58,7 @@ pub(super) async fn hide_direct_conversation(
         .optional()?
         .ok_or_else(conversation_not_found)?;
 
-    if conversation.kind != "direct"
+    if ConversationKind::of(&conversation) != Some(ConversationKind::Direct)
         || (conversation.direct_user_low_id != Some(user_id)
             && conversation.direct_user_high_id != Some(user_id))
     {
@@ -168,7 +163,7 @@ pub(super) async fn open_direct_conversation(
                 request_id: Some(request.id),
             }));
         }
-        return Err(direct_request_exists());
+        return Err(ApiError::conflict(DIRECT_REQUEST_EXISTS));
     }
 
     let request: DirectMessageRequest = diesel::insert_into(direct_message_requests::table)
@@ -179,12 +174,7 @@ pub(super) async fn open_direct_conversation(
         .returning(DirectMessageRequest::as_returning())
         .get_result(&mut conn)
         .await
-        .map_err(|error| match error {
-            DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _) => {
-                direct_request_exists()
-            }
-            error => error.into(),
-        })?;
+        .map_err(ApiError::when_unique_violation(DIRECT_REQUEST_EXISTS))?;
 
     state
         .social_events
@@ -253,12 +243,9 @@ pub(super) async fn respond_to_direct_message_request(
                 .returning(DirectMessageRequest::as_returning())
                 .get_result(conn)
                 .await
-                .map_err(|error| match error {
-                    DieselError::NotFound => {
-                        ApiError::not_found("Direct-message request is no longer available")
-                    }
-                    error => error.into(),
-                })?;
+                .map_err(ApiError::when_not_found(
+                    "Direct-message request is no longer available",
+                ))?;
 
                 let conversation = if request.accept {
                     Some(
@@ -352,12 +339,7 @@ fn conversation_not_found() -> ApiError {
     ApiError::not_found("Conversation not found")
 }
 
-fn direct_request_exists() -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        "A direct-message request already exists for these users",
-    )
-}
+const DIRECT_REQUEST_EXISTS: &str = "A direct-message request already exists for these users";
 
 async fn unhide(
     conn: &mut AsyncPgConnection,

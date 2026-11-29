@@ -5,7 +5,7 @@ use diesel::{
 };
 use uuid::Uuid;
 
-use crate::{schema::meeting_rooms, social::groups::models::GroupAccessPolicy};
+use crate::{schema::meeting_rooms, social::groups::services::GroupAccessPolicy};
 
 #[derive(Debug, Queryable, Selectable)]
 #[diesel(table_name = meeting_rooms)]

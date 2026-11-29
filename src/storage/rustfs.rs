@@ -3,14 +3,14 @@ use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{Client, primitives::ByteStream};
 
-use super::avatars::{AvatarObject, AvatarStorage};
+use super::objects::{ObjectStorage, StoredObject};
 
-pub struct S3AvatarStorage {
+pub struct S3ObjectStorage {
     client: Client,
     bucket: String,
 }
 
-impl S3AvatarStorage {
+impl S3ObjectStorage {
     pub async fn from_env() -> anyhow::Result<Self> {
         let endpoint = required_env("RUSTFS_ENDPOINT")?;
         let access_key = required_env("RUSTFS_ACCESS_KEY")?;
@@ -52,7 +52,7 @@ impl S3AvatarStorage {
 }
 
 #[async_trait]
-impl AvatarStorage for S3AvatarStorage {
+impl ObjectStorage for S3ObjectStorage {
     async fn upload(&self, key: &str, content_type: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
         self.client
             .put_object()
@@ -75,7 +75,7 @@ impl AvatarStorage for S3AvatarStorage {
         Ok(())
     }
 
-    async fn download(&self, key: &str) -> anyhow::Result<AvatarObject> {
+    async fn download(&self, key: &str) -> anyhow::Result<StoredObject> {
         let object = self
             .client
             .get_object()
@@ -87,7 +87,7 @@ impl AvatarStorage for S3AvatarStorage {
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_string());
         let bytes = object.body.collect().await?.into_bytes().to_vec();
-        Ok(AvatarObject {
+        Ok(StoredObject {
             content_type,
             bytes,
         })

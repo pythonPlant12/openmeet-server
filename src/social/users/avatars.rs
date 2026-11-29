@@ -2,21 +2,17 @@
 //! avatar has a small square thumbnail next to the original, and full images load only on demand.
 //! The thumbnail key is derived from the original key, so no extra database column is needed.
 //! Uploads are checked here before anything is stored. Groups use the same storage for group avatars.
+//! The HTTP side, the avatar query and response and the multipart upload, is in `services`.
 
 use std::io::Cursor;
 
-use axum::{
-    body::Body,
-    extract::Multipart,
-    http::{HeaderMap, StatusCode, header},
-    response::Response,
-};
+use axum::http::StatusCode;
 use image::{ImageFormat, ImageReader, Limits, imageops::FilterType};
 use serde::Deserialize;
 
 use crate::{
-    common::{ApiError, ApiResult, http::has_matching_if_none_match},
-    storage::AvatarStorage,
+    common::{ApiError, ApiResult},
+    storage::ObjectStorage,
 };
 
 /// Covers 48px list avatars on high-density screens and the 112px account tile.
@@ -24,7 +20,7 @@ const THUMBNAIL_SIZE: u32 = 128;
 const MAX_SOURCE_DIMENSION: u32 = 8_192;
 const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 const THUMBNAIL_JPEG_QUALITY: u8 = 85;
-const CACHE_CONTROL: &str = "private, no-cache, max-age=0, must-revalidate";
+const STORAGE_UNAVAILABLE: &str = "Avatar storage is unavailable";
 
 const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 /// The request body limit for avatar uploads: the largest avatar plus room for the multipart framing.
@@ -36,12 +32,6 @@ pub(crate) enum AvatarSize {
     Thumb,
     #[default]
     Full,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct AvatarQuery {
-    #[serde(default)]
-    pub(crate) size: AvatarSize,
 }
 
 struct Thumbnail {
@@ -99,7 +89,7 @@ fn render_thumbnail(bytes: &[u8]) -> anyhow::Result<Thumbnail> {
 /// Stores an uploaded avatar and its thumbnail. Undecodable images are rejected before anything
 /// is written, and a failed thumbnail write removes the original so no half-stored avatar remains.
 pub(crate) async fn store_avatar(
-    storage: &dyn AvatarStorage,
+    storage: &dyn ObjectStorage,
     key: &str,
     content_type: &str,
     bytes: Vec<u8>,
@@ -107,7 +97,7 @@ pub(crate) async fn store_avatar(
     let source = bytes.clone();
     let thumbnail = tokio::task::spawn_blocking(move || render_thumbnail(&source))
         .await
-        .map_err(|error| storage_error(error.into()))?
+        .map_err(ApiError::storage_unavailable(STORAGE_UNAVAILABLE))?
         .map_err(|error| {
             tracing::warn!(%error, "Rejected undecodable avatar upload");
             ApiError::new(
@@ -119,7 +109,7 @@ pub(crate) async fn store_avatar(
     storage
         .upload(key, content_type, bytes)
         .await
-        .map_err(storage_error)?;
+        .map_err(ApiError::storage_unavailable(STORAGE_UNAVAILABLE))?;
     if let Err(error) = storage
         .upload(&thumbnail_key(key), thumbnail.content_type, thumbnail.bytes)
         .await
@@ -127,68 +117,60 @@ pub(crate) async fn store_avatar(
         if let Err(delete_error) = storage.delete(key).await {
             tracing::error!(%delete_error, avatar_key = %key, "Failed to remove avatar without thumbnail");
         }
-        return Err(storage_error(error));
+        return Err(ApiError::storage_unavailable(STORAGE_UNAVAILABLE)(error));
     }
     Ok(())
 }
 
 /// Removes an avatar and its thumbnail. Both deletes run so one failure does not leak the other.
-pub(crate) async fn delete_avatar(storage: &dyn AvatarStorage, key: &str) -> anyhow::Result<()> {
+pub(crate) async fn delete_avatar(storage: &dyn ObjectStorage, key: &str) -> anyhow::Result<()> {
     let original = storage.delete(key).await;
     let thumbnail = storage.delete(&thumbnail_key(key)).await;
     original.and(thumbnail)
 }
 
-/// Serves an avatar in the requested size with an ETag. Avatars stored before thumbnails existed
-/// get their thumbnail rendered and saved on first request.
-pub(crate) async fn avatar_response(
-    storage: &dyn AvatarStorage,
-    headers: &HeaderMap,
-    avatar_key: &str,
-    size: AvatarSize,
-) -> ApiResult<Response> {
-    let etag = match size {
+/// The ETag of an avatar in the requested size. Each upload gets a new key, so the key is the version.
+pub(crate) fn avatar_etag(avatar_key: &str, size: AvatarSize) -> String {
+    match size {
         AvatarSize::Full => format!("\"{avatar_key}\""),
         AvatarSize::Thumb => format!("\"{}\"", thumbnail_key(avatar_key)),
-    };
-    if has_matching_if_none_match(headers, &etag) {
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, etag)
-            .header(header::CACHE_CONTROL, CACHE_CONTROL)
-            .body(Body::empty())
-            .map_err(ApiError::internal);
     }
+}
 
-    let (content_type, bytes) = match size {
+/// The content type and bytes of an avatar in the requested size. Avatars stored before thumbnails
+/// existed get their thumbnail rendered and saved on first request.
+pub(crate) async fn load_avatar(
+    storage: &dyn ObjectStorage,
+    avatar_key: &str,
+    size: AvatarSize,
+) -> ApiResult<(String, Vec<u8>)> {
+    match size {
         AvatarSize::Full => {
-            let avatar = storage.download(avatar_key).await.map_err(storage_error)?;
-            (avatar.content_type, avatar.bytes)
+            let avatar = storage
+                .download(avatar_key)
+                .await
+                .map_err(ApiError::storage_unavailable(STORAGE_UNAVAILABLE))?;
+            Ok((avatar.content_type, avatar.bytes))
         }
         AvatarSize::Thumb => match storage.download(&thumbnail_key(avatar_key)).await {
-            Ok(thumbnail) => (thumbnail.content_type, thumbnail.bytes),
-            Err(_) => backfill_thumbnail(storage, avatar_key).await?,
+            Ok(thumbnail) => Ok((thumbnail.content_type, thumbnail.bytes)),
+            Err(_) => backfill_thumbnail(storage, avatar_key).await,
         },
-    };
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::ETAG, etag)
-        .header(header::CACHE_CONTROL, CACHE_CONTROL)
-        .body(Body::from(bytes))
-        .map_err(ApiError::internal)
+    }
 }
 
 async fn backfill_thumbnail(
-    storage: &dyn AvatarStorage,
+    storage: &dyn ObjectStorage,
     avatar_key: &str,
 ) -> ApiResult<(String, Vec<u8>)> {
-    let original = storage.download(avatar_key).await.map_err(storage_error)?;
+    let original = storage
+        .download(avatar_key)
+        .await
+        .map_err(ApiError::storage_unavailable(STORAGE_UNAVAILABLE))?;
     let source = original.bytes.clone();
     let rendered = tokio::task::spawn_blocking(move || render_thumbnail(&source))
         .await
-        .map_err(|error| storage_error(error.into()))?;
+        .map_err(ApiError::storage_unavailable(STORAGE_UNAVAILABLE))?;
     let thumbnail = match rendered {
         Ok(thumbnail) => thumbnail,
         Err(error) => {
@@ -217,48 +199,40 @@ pub(crate) struct AvatarUpload {
     pub(crate) bytes: Vec<u8>,
 }
 
-/// Reads the one `avatar` field of a multipart upload and checks its type, size, and signature before
-/// anything is stored.
-pub(crate) async fn parse_avatar_upload(mut multipart: Multipart) -> ApiResult<AvatarUpload> {
-    let mut avatar = None;
+/// Checks an uploaded avatar's declared content type and returns it with the file extension to store
+/// it under.
+pub(crate) fn check_avatar_type(content_type: Option<&str>) -> ApiResult<(String, &'static str)> {
+    let content_type = content_type.map(str::to_owned).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Avatar content type is required",
+        )
+    })?;
+    let extension = avatar_extension(&content_type).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Avatar must be a JPEG, PNG, WebP, or GIF image",
+        )
+    })?;
+    Ok((content_type, extension))
+}
 
-    while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
-        if field.name() != Some("avatar") || avatar.is_some() {
-            return Err(ApiError::bad_request("Submit exactly one avatar file"));
-        }
-        let content_type = field.content_type().map(str::to_owned).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Avatar content type is required",
-            )
-        })?;
-        let extension = avatar_extension(&content_type).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Avatar must be a JPEG, PNG, WebP, or GIF image",
-            )
-        })?;
-        let bytes = field.bytes().await.map_err(multipart_error)?;
-        if !valid_avatar_size(bytes.len()) {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Avatar must be between 1 byte and 5 MiB",
-            ));
-        }
-        if !has_image_signature(&content_type, &bytes) {
-            return Err(ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Avatar contents do not match its image type",
-            ));
-        }
-        avatar = Some(AvatarUpload {
-            content_type,
-            extension,
-            bytes: bytes.to_vec(),
-        });
+/// Checks an uploaded avatar's size and signature against the content type that
+/// [`check_avatar_type`] accepted.
+pub(crate) fn check_avatar_bytes(content_type: &str, bytes: &[u8]) -> ApiResult<()> {
+    if !valid_avatar_size(bytes.len()) {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Avatar must be between 1 byte and 5 MiB",
+        ));
     }
-
-    avatar.ok_or_else(|| ApiError::bad_request("Avatar file is required"))
+    if !has_image_signature(content_type, bytes) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Avatar contents do not match its image type",
+        ));
+    }
+    Ok(())
 }
 
 fn avatar_extension(content_type: &str) -> Option<&'static str> {
@@ -292,19 +266,6 @@ fn image_media_type(content_type: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase()
-}
-
-fn multipart_error(error: axum::extract::multipart::MultipartError) -> ApiError {
-    tracing::warn!(%error, "Invalid avatar upload");
-    ApiError::bad_request("Invalid avatar upload")
-}
-
-fn storage_error(error: anyhow::Error) -> ApiError {
-    tracing::error!(%error, "Avatar storage error");
-    ApiError::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Avatar storage is unavailable",
-    )
 }
 
 #[cfg(test)]

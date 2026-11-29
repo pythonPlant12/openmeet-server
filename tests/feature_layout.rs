@@ -43,6 +43,7 @@ const NOUN_FILES: &[&str] = &[
     "social/groups/access.rs",
     "social/groups/codes.rs",
     "social/groups/paging.rs",
+    "social/groups/validation.rs",
     "social/link_previews/fetcher.rs",
     "social/users/avatars.rs",
     "social/users/deletion.rs",

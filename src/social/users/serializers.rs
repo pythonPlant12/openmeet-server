@@ -2,7 +2,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::models::UserStatus;
+use super::services::UserStatus;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct SearchUsersQuery {

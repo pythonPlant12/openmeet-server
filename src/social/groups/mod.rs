@@ -8,10 +8,10 @@ mod codes;
 mod handlers;
 pub(crate) mod invitations;
 mod members;
-pub(crate) mod models;
 mod paging;
 mod routes;
 mod serializers;
 pub(crate) mod services;
+mod validation;
 
 pub(crate) use routes::routes;

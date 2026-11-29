@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{
     JwtConfig,
-    permissions::{models::Permission, services::user_permissions},
+    permissions::services::{Permission, user_permissions},
 };
 use crate::{
     AppState,
@@ -65,8 +65,8 @@ impl OptionalFromRequestParts<AppState> for CurrentUser {
 }
 
 /// A signed-in user whose role holds `admin.access`, with that role and its permissions. Extracting it
-/// rejects with 401 for a bad token or an unknown user, and with 403 without `admin.access`. A handler
-/// that needs more states it with [`AdminUser::require`].
+/// rejects with 401 for a bad token or an unknown user, with 500 when the database fails, and with 403
+/// without `admin.access`. A handler that needs more states it with [`AdminUser::require`].
 #[derive(Debug, Clone)]
 pub(crate) struct AdminUser {
     id: Uuid,
@@ -134,13 +134,13 @@ impl FromRequestParts<AppState> for AdminUser {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Self> {
         let id = user_id_from_headers(&state.jwt, &parts.headers)?;
         let mut conn = state.pool.get().await?;
-        // A token for an account that no longer exists is treated like a bad token.
-        let role: String = users::table
-            .find(id)
-            .select(users::role)
-            .first(&mut conn)
-            .await
-            .map_err(|_| ApiError::unauthorized("User not found"))?;
+        let role = admin_role(
+            users::table
+                .find(id)
+                .select(users::role)
+                .first(&mut conn)
+                .await,
+        )?;
         let permissions = user_permissions(&mut conn, id).await?.into_iter().collect();
         let admin = Self {
             id,
@@ -150,6 +150,14 @@ impl FromRequestParts<AppState> for AdminUser {
         admin.require(Permission::AdminAccess)?;
         Ok(admin)
     }
+}
+
+/// The role of the token's account. A token for an account that no longer exists is treated like a bad
+/// token; a database failure is the shared 500.
+fn admin_role(lookup: QueryResult<String>) -> ApiResult<String> {
+    lookup
+        .optional()?
+        .ok_or_else(|| ApiError::unauthorized("User not found"))
 }
 
 fn user_id_from_headers(jwt: &JwtConfig, headers: &HeaderMap) -> ApiResult<Uuid> {
@@ -235,6 +243,24 @@ mod tests {
         let result = user_id_from_headers(&jwt(), &headers(Some(&format!("Bearer {token}"))));
 
         assert_eq!(rejection(result).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_admin_account_is_a_bad_token_but_a_database_failure_is_a_500() {
+        let missing = admin_role(Err(diesel::result::Error::NotFound)).unwrap_err();
+        let failed = admin_role(Err(diesel::result::Error::BrokenTransactionManager)).unwrap_err();
+
+        assert_eq!(
+            rejection(Err::<Uuid, _>(missing)).await,
+            (StatusCode::UNAUTHORIZED, "User not found".to_string())
+        );
+        assert_eq!(
+            rejection(Err::<Uuid, _>(failed)).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string()
+            )
+        );
     }
 
     #[test]

@@ -28,7 +28,10 @@ use crate::{
     common::{ApiError, ApiResult},
     schema::{call_session_members, call_sessions, conversation_members, conversations, users},
     social::{
-        conversations::{models::Conversation, services::group_avatar_url},
+        conversations::{
+            models::Conversation,
+            services::{ConversationKind, group_avatar_url},
+        },
         events::services::{AlertCallKind, SocialAlert, SocialResource},
         users::services::user_avatar_url,
     },
@@ -267,7 +270,7 @@ async fn alert_incoming_call(
             })
             .ok()
             .and_then(|conversation| {
-                if conversation.kind == "group" {
+                if ConversationKind::of(&conversation) == Some(ConversationKind::Group) {
                     group_avatar_url(&conversation)
                 } else {
                     caller_avatar_key
@@ -526,10 +529,7 @@ async fn load_conversation_for_update(
         .select(Conversation::as_select())
         .first(conn)
         .await
-        .map_err(|error| match error {
-            DieselError::NotFound => ApiError::not_found("Conversation not found"),
-            error => error.into(),
-        })
+        .map_err(ApiError::when_not_found("Conversation not found"))
 }
 
 /// The people a new call on the conversation rings, including the caller. Fails with 403 when the caller
@@ -539,8 +539,8 @@ async fn snapshot_participants(
     conversation: &Conversation,
     caller_id: Uuid,
 ) -> ApiResult<Vec<Uuid>> {
-    match conversation.kind.as_str() {
-        "direct" => match (
+    match ConversationKind::of(conversation) {
+        Some(ConversationKind::Direct) => match (
             conversation.direct_user_low_id,
             conversation.direct_user_high_id,
         ) {
@@ -549,7 +549,7 @@ async fn snapshot_participants(
             }
             _ => Err(ApiError::forbidden("Conversation access denied")),
         },
-        "group" => {
+        Some(ConversationKind::Group) => {
             let member_ids = conversation_members::table
                 .filter(conversation_members::conversation_id.eq(conversation.id))
                 .select(conversation_members::user_id)
@@ -561,7 +561,7 @@ async fn snapshot_participants(
                 Err(ApiError::forbidden("Conversation access denied"))
             }
         }
-        _ => Err(ApiError::internal("invalid conversation kind")),
+        None => Err(ApiError::internal("invalid conversation kind")),
     }
 }
 

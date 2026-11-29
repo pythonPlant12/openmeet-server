@@ -29,7 +29,7 @@ use crate::{
     AppState,
     auth::{
         CurrentUser,
-        permissions::{models::Permission, services::require_permission},
+        permissions::services::{Permission, require_permission},
     },
     common::{ApiError, ApiResult},
     schema::{
@@ -40,7 +40,8 @@ use crate::{
         conversations::{
             models::Conversation,
             services::{
-                authorize_conversation_access, bump_for_new_message, group_avatar_url, mark_read,
+                ConversationKind, authorize_conversation_access, bump_for_new_message,
+                group_avatar_url, mark_read,
             },
         },
         events::services::{SocialAlert, SocialResource},
@@ -435,7 +436,11 @@ pub(super) async fn alert_new_message(
         })
         .ok();
     let avatar_url = match &conversation {
-        Some(conversation) if conversation.kind == "group" => group_avatar_url(conversation),
+        Some(conversation)
+            if ConversationKind::of(conversation) == Some(ConversationKind::Group) =>
+        {
+            group_avatar_url(conversation)
+        }
         _ => sender_avatar_url(conn, message.sender_id).await,
     };
     let conversation_title = conversation.and_then(|conversation| conversation.title);
@@ -487,7 +492,7 @@ pub(super) async fn conversation_participants(
         .first(conn)
         .await?;
 
-    if conversation.kind == "direct" {
+    if ConversationKind::of(&conversation) == Some(ConversationKind::Direct) {
         return Ok([
             conversation.direct_user_low_id,
             conversation.direct_user_high_id,

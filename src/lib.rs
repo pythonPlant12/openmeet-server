@@ -21,7 +21,7 @@ use rooms::MeetingRecorder;
 use sfu::repository::RoomRepository;
 use signaling::handler::websocket_handler;
 use social::SocialEventHub;
-use storage::AvatarStorage;
+use storage::ObjectStorage;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,7 +30,7 @@ pub struct AppState {
     pub room_repo: Arc<dyn RoomRepository>,
     pub metrics_handle: PrometheusHandle,
     pub enforce_room_access: bool,
-    pub avatar_storage: Arc<dyn AvatarStorage>,
+    pub object_storage: Arc<dyn ObjectStorage>,
     pub social_events: SocialEventHub,
     pub meeting_recorder: MeetingRecorder,
 }
