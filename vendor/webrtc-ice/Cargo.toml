@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "webrtc-ice"
-version = "0.17.1"
+version = "0.17.3"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 build = false
 autolib = false

@@ -8,7 +8,7 @@ use axum::{
 };
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::{AsyncConnection, RunQueryDsl, scoped_futures::ScopedFutureExt};
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -54,56 +54,53 @@ pub(super) async fn create_group_invitation(
 
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let notified = conn
-        .transaction(|conn| {
-            async move {
-                // Locking the group row serializes invitations, so the pending check below is safe.
-                let (group, _) = require_group_admin_for_update(conn, group_id, user_id).await?;
-                if group_policy(&group)? != GroupAccessPolicy::Password {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "Only password-protected groups use invitations".to_string(),
-                    )
-                        .into());
-                }
-                ensure_user_exists(conn, invitee_id).await?;
-                if group_member_role(conn, group_id, invitee_id)
-                    .await?
-                    .is_some()
-                {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "That person is already a member".to_string(),
-                    )
-                        .into());
-                }
-                if pending_invitation_exists(conn, group_id, invitee_id).await? {
-                    return Ok(false);
-                }
-
-                let invitation_id: Uuid = diesel::insert_into(group_invitations::table)
-                    .values(NewGroupInvitation {
-                        conversation_id: group_id,
-                        inviter_id: user_id,
-                        invitee_id,
-                    })
-                    .returning(group_invitations::id)
-                    .get_result(conn)
-                    .await?;
-                create_notification(
-                    conn,
-                    invitee_id,
-                    user_id,
-                    "groupInvitation",
-                    json!({
-                        "invitationId": invitation_id,
-                        "groupId": group_id,
-                        "groupTitle": group.title,
-                    }),
+        .transaction(async move |conn| {
+            // Locking the group row serializes invitations, so the pending check below is safe.
+            let (group, _) = require_group_admin_for_update(conn, group_id, user_id).await?;
+            if group_policy(&group)? != GroupAccessPolicy::Password {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Only password-protected groups use invitations".to_string(),
                 )
-                .await?;
-                Ok::<_, ConversationError>(true)
+                    .into());
             }
-            .scope_boxed()
+            ensure_user_exists(conn, invitee_id).await?;
+            if group_member_role(conn, group_id, invitee_id)
+                .await?
+                .is_some()
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "That person is already a member".to_string(),
+                )
+                    .into());
+            }
+            if pending_invitation_exists(conn, group_id, invitee_id).await? {
+                return Ok(false);
+            }
+
+            let invitation_id: Uuid = diesel::insert_into(group_invitations::table)
+                .values(NewGroupInvitation {
+                    conversation_id: group_id,
+                    inviter_id: user_id,
+                    invitee_id,
+                })
+                .returning(group_invitations::id)
+                .get_result(conn)
+                .await?;
+            create_notification(
+                conn,
+                invitee_id,
+                user_id,
+                "groupInvitation",
+                json!({
+                    "invitationId": invitation_id,
+                    "groupId": group_id,
+                    "groupTitle": group.title,
+                }),
+            )
+            .await?;
+            Ok::<_, ConversationError>(true)
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -168,24 +165,21 @@ pub(super) async fn accept_group_invitation(
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let (group, role): (Conversation, String) = conn
-        .transaction(|conn| {
-            async move {
-                let invitation =
-                    load_pending_invitation_for_update(conn, invitation_id, user_id).await?;
-                let group = load_group_for_update(conn, invitation.conversation_id).await?;
-                let role = match group_member_role(conn, group.id, user_id).await? {
-                    Some(role) => role,
-                    None => {
-                        // Admission rules apply at join time: a wrong password keeps the invitation pending.
-                        authorize_group_admission(conn, &group, user_id, request.password).await?;
-                        add_member(conn, group.id, user_id).await?;
-                        "member".to_string()
-                    }
-                };
-                resolve_invitation(conn, invitation.id, "accepted").await?;
-                Ok::<_, ConversationError>((group, role))
-            }
-            .scope_boxed()
+        .transaction(async move |conn| {
+            let invitation =
+                load_pending_invitation_for_update(conn, invitation_id, user_id).await?;
+            let group = load_group_for_update(conn, invitation.conversation_id).await?;
+            let role = match group_member_role(conn, group.id, user_id).await? {
+                Some(role) => role,
+                None => {
+                    // Admission rules apply at join time: a wrong password keeps the invitation pending.
+                    authorize_group_admission(conn, &group, user_id, request.password).await?;
+                    add_member(conn, group.id, user_id).await?;
+                    "member".to_string()
+                }
+            };
+            resolve_invitation(conn, invitation.id, "accepted").await?;
+            Ok::<_, ConversationError>((group, role))
         })
         .await
         .map_err(ConversationError::into_api_error)?;

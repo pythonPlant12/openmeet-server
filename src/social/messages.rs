@@ -14,9 +14,7 @@ use diesel::{
     sql_query,
     sql_types::{Array, BigInt, Bool, Text, Uuid as SqlUuid},
 };
-use diesel_async::{
-    AsyncConnection, AsyncPgConnection, RunQueryDsl, scoped_futures::ScopedFutureExt,
-};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use crate::{
@@ -117,48 +115,45 @@ pub(crate) async fn create_message(
     require_permission(&mut conn, user_id, Permission::MessagesSend).await?;
 
     let (message, sender_nickname, recipients): (ConversationMessage, String, Vec<Uuid>) = conn
-        .transaction(|conn| {
-            async move {
-                authorize_conversation_access(conn, conversation_id, user_id).await?;
-                if let Some(sequence) = reply_to_sequence {
-                    ensure_message_in_conversation(conn, conversation_id, sequence).await?;
-                }
-                let recipients = conversation_participants(conn, conversation_id).await?;
-                let (sender_name, sender_nickname) = users::table
-                    .find(user_id)
-                    .select((users::name, users::nickname))
-                    .first(conn)
-                    .await
-                    .map_err(internal_error)?;
-                let message = diesel::insert_into(conversation_messages::table)
-                    .values(NewConversationMessage {
-                        conversation_id,
-                        sender_id: user_id,
-                        sender_name,
-                        content,
-                        reply_to_sequence,
-                    })
-                    .returning(ConversationMessage::as_returning())
-                    .get_result(conn)
-                    .await
-                    .map_err(internal_error)?;
-                diesel::update(conversations::table.find(conversation_id))
-                    .set(conversations::updated_at.eq(Utc::now()))
-                    .execute(conn)
-                    .await
-                    .map_err(internal_error)?;
-                diesel::delete(
-                    conversation_hidden_states::table
-                        .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
-                        .filter(conversation_hidden_states::user_id.ne(user_id)),
-                )
+        .transaction(async move |conn| {
+            authorize_conversation_access(conn, conversation_id, user_id).await?;
+            if let Some(sequence) = reply_to_sequence {
+                ensure_message_in_conversation(conn, conversation_id, sequence).await?;
+            }
+            let recipients = conversation_participants(conn, conversation_id).await?;
+            let (sender_name, sender_nickname) = users::table
+                .find(user_id)
+                .select((users::name, users::nickname))
+                .first(conn)
+                .await
+                .map_err(internal_error)?;
+            let message = diesel::insert_into(conversation_messages::table)
+                .values(NewConversationMessage {
+                    conversation_id,
+                    sender_id: user_id,
+                    sender_name,
+                    content,
+                    reply_to_sequence,
+                })
+                .returning(ConversationMessage::as_returning())
+                .get_result(conn)
+                .await
+                .map_err(internal_error)?;
+            diesel::update(conversations::table.find(conversation_id))
+                .set(conversations::updated_at.eq(Utc::now()))
                 .execute(conn)
                 .await
                 .map_err(internal_error)?;
+            diesel::delete(
+                conversation_hidden_states::table
+                    .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
+                    .filter(conversation_hidden_states::user_id.ne(user_id)),
+            )
+            .execute(conn)
+            .await
+            .map_err(internal_error)?;
 
-                Ok((message, sender_nickname, recipients))
-            }
-            .scope_boxed()
+            Ok((message, sender_nickname, recipients))
         })
         .await
         .map_err(MessageError::into_api_error)?;
@@ -220,77 +215,71 @@ pub(crate) async fn create_message_with_attachments(
         }
     };
 
+    let attachments = &uploaded_attachments;
     let result: Result<(ConversationMessage, String, Vec<Uuid>), MessageError> = conn
-        .transaction(|conn| {
-            let attachments = &uploaded_attachments;
-            async move {
-                // Membership and reply target can change while multipart data is being received.
-                authorize_conversation_access(conn, conversation_id, user_id).await?;
-                if let Some(sequence) = reply_to_sequence {
-                    ensure_message_in_conversation(conn, conversation_id, sequence).await?;
-                }
-                let recipients = conversation_participants(conn, conversation_id).await?;
-                let (sender_name, sender_nickname) = users::table
-                    .find(user_id)
-                    .select((users::name, users::nickname))
-                    .first(conn)
-                    .await
-                    .map_err(internal_error)?;
-                let message = diesel::insert_into(conversation_messages::table)
-                    .values(NewConversationMessage {
-                        conversation_id,
-                        sender_id: user_id,
-                        sender_name,
-                        content,
-                        reply_to_sequence,
+        .transaction(async move |conn| {
+            // Membership and reply target can change while multipart data is being received.
+            authorize_conversation_access(conn, conversation_id, user_id).await?;
+            if let Some(sequence) = reply_to_sequence {
+                ensure_message_in_conversation(conn, conversation_id, sequence).await?;
+            }
+            let recipients = conversation_participants(conn, conversation_id).await?;
+            let (sender_name, sender_nickname) = users::table
+                .find(user_id)
+                .select((users::name, users::nickname))
+                .first(conn)
+                .await
+                .map_err(internal_error)?;
+            let message = diesel::insert_into(conversation_messages::table)
+                .values(NewConversationMessage {
+                    conversation_id,
+                    sender_id: user_id,
+                    sender_name,
+                    content,
+                    reply_to_sequence,
+                })
+                .returning(ConversationMessage::as_returning())
+                .get_result(conn)
+                .await
+                .map_err(internal_error)?;
+            if !attachments.is_empty() {
+                let rows = attachments
+                    .iter()
+                    .map(|attachment| NewConversationMessageAttachment {
+                        id: attachment.id,
+                        message_sequence: message.sequence,
+                        storage_key: attachment.storage_key.clone(),
+                        file_name: attachment.file_name.clone(),
+                        content_type: attachment.content_type.clone(),
+                        byte_size: attachment.byte_size,
+                        voice_duration_ms: attachment.voice.as_ref().map(|voice| voice.duration_ms),
+                        voice_waveform: attachment
+                            .voice
+                            .as_ref()
+                            .map(|voice| voice.waveform.clone()),
                     })
-                    .returning(ConversationMessage::as_returning())
-                    .get_result(conn)
-                    .await
-                    .map_err(internal_error)?;
-                if !attachments.is_empty() {
-                    let rows = attachments
-                        .iter()
-                        .map(|attachment| NewConversationMessageAttachment {
-                            id: attachment.id,
-                            message_sequence: message.sequence,
-                            storage_key: attachment.storage_key.clone(),
-                            file_name: attachment.file_name.clone(),
-                            content_type: attachment.content_type.clone(),
-                            byte_size: attachment.byte_size,
-                            voice_duration_ms: attachment
-                                .voice
-                                .as_ref()
-                                .map(|voice| voice.duration_ms),
-                            voice_waveform: attachment
-                                .voice
-                                .as_ref()
-                                .map(|voice| voice.waveform.clone()),
-                        })
-                        .collect::<Vec<_>>();
-                    diesel::insert_into(conversation_message_attachments::table)
-                        .values(&rows)
-                        .execute(conn)
-                        .await
-                        .map_err(internal_error)?;
-                }
-                diesel::update(conversations::table.find(conversation_id))
-                    .set(conversations::updated_at.eq(Utc::now()))
+                    .collect::<Vec<_>>();
+                diesel::insert_into(conversation_message_attachments::table)
+                    .values(&rows)
                     .execute(conn)
                     .await
                     .map_err(internal_error)?;
-                diesel::delete(
-                    conversation_hidden_states::table
-                        .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
-                        .filter(conversation_hidden_states::user_id.ne(user_id)),
-                )
+            }
+            diesel::update(conversations::table.find(conversation_id))
+                .set(conversations::updated_at.eq(Utc::now()))
                 .execute(conn)
                 .await
                 .map_err(internal_error)?;
+            diesel::delete(
+                conversation_hidden_states::table
+                    .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
+                    .filter(conversation_hidden_states::user_id.ne(user_id)),
+            )
+            .execute(conn)
+            .await
+            .map_err(internal_error)?;
 
-                Ok((message, sender_nickname, recipients))
-            }
-            .scope_boxed()
+            Ok((message, sender_nickname, recipients))
         })
         .await;
     let (message, sender_nickname, recipients) = match result {
@@ -385,32 +374,29 @@ pub(crate) async fn toggle_message_reaction(
     let emoji = validate_reaction(&request.emoji)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let recipients = conn
-        .transaction(|conn| {
-            async move {
-                authorize_conversation_access(conn, conversation_id, user_id).await?;
-                ensure_message_in_conversation(conn, conversation_id, sequence).await?;
-                let inserted = diesel::insert_into(message_reactions::table)
-                    .values((
-                        message_reactions::message_sequence.eq(sequence),
-                        message_reactions::user_id.eq(user_id),
-                        message_reactions::emoji.eq(&emoji),
-                    ))
-                    .on_conflict_do_nothing()
-                    .execute(conn)
-                    .await?;
-                if inserted == 0 {
-                    diesel::delete(
-                        message_reactions::table
-                            .filter(message_reactions::message_sequence.eq(sequence))
-                            .filter(message_reactions::user_id.eq(user_id))
-                            .filter(message_reactions::emoji.eq(&emoji)),
-                    )
-                    .execute(conn)
-                    .await?;
-                }
-                Ok::<_, MessageError>(conversation_participants(conn, conversation_id).await?)
+        .transaction(async move |conn| {
+            authorize_conversation_access(conn, conversation_id, user_id).await?;
+            ensure_message_in_conversation(conn, conversation_id, sequence).await?;
+            let inserted = diesel::insert_into(message_reactions::table)
+                .values((
+                    message_reactions::message_sequence.eq(sequence),
+                    message_reactions::user_id.eq(user_id),
+                    message_reactions::emoji.eq(&emoji),
+                ))
+                .on_conflict_do_nothing()
+                .execute(conn)
+                .await?;
+            if inserted == 0 {
+                diesel::delete(
+                    message_reactions::table
+                        .filter(message_reactions::message_sequence.eq(sequence))
+                        .filter(message_reactions::user_id.eq(user_id))
+                        .filter(message_reactions::emoji.eq(&emoji)),
+                )
+                .execute(conn)
+                .await?;
             }
-            .scope_boxed()
+            Ok::<_, MessageError>(conversation_participants(conn, conversation_id).await?)
         })
         .await
         .map_err(MessageError::into_api_error)?;

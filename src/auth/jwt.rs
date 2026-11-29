@@ -22,9 +22,12 @@ pub struct JwtConfig {
 
 impl JwtConfig {
     pub fn new(secret: &str, access_token_minutes: i64, refresh_token_days: i64) -> Self {
+        // jsonwebtoken rejects an empty HMAC key, so a blank JWT_SECRET stops startup here.
         Self {
-            encoding_key: EncodingKey::from_secret(secret.as_bytes()),
-            decoding_key: DecodingKey::from_secret(secret.as_bytes()),
+            encoding_key: EncodingKey::from_secret(secret.as_bytes())
+                .expect("JWT secret must not be empty"),
+            decoding_key: DecodingKey::from_secret(secret.as_bytes())
+                .expect("JWT secret must not be empty"),
             access_token_minutes,
             refresh_token_days,
         }

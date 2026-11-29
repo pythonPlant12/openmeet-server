@@ -1,9 +1,6 @@
 use std::collections::HashSet;
 
-use argon2::{
-    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
-    password_hash::{SaltString, rand_core::OsRng},
-};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
@@ -19,7 +16,7 @@ use diesel::{
     sql_query,
     sql_types::{Array, BigInt, Bool, Nullable, Text, Timestamptz, Uuid as SqlUuid},
 };
-use diesel_async::{AsyncConnection, RunQueryDsl, scoped_futures::ScopedFutureExt};
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use crate::{
@@ -279,51 +276,47 @@ async fn create_group(
     let initial_member_ids = member_ids.clone();
     let access_policy = request.access_policy;
     let conversation: Conversation = conn
-        .transaction(|conn| {
-            async move {
-                validate_initial_member_friendships(conn, user_id, &member_ids, access_policy)
-                    .await?;
+        .transaction(async move |conn| {
+            validate_initial_member_friendships(conn, user_id, &member_ids, access_policy).await?;
 
-                let conversation: Conversation = diesel::insert_into(conversations::table)
-                    .values(NewConversation {
-                        id: group_id,
-                        kind: "group".to_string(),
-                        creator_id: user_id,
-                        title: Some(title),
-                        access_policy: Some(access_policy.as_db_value().to_string()),
-                        password_hash,
-                        direct_user_low_id: None,
-                        direct_user_high_id: None,
-                        group_code: Some(group_code),
-                        legacy_group_code: None,
-                        avatar_key: None,
-                    })
-                    .returning(Conversation::as_returning())
-                    .get_result(conn)
-                    .await?;
-                let mut members = Vec::with_capacity(member_ids.len() + 1);
-                members.push(NewConversationMember {
-                    conversation_id: conversation.id,
-                    user_id,
-                    role: "creator".to_string(),
-                });
-                members.extend(
-                    member_ids
-                        .into_iter()
-                        .map(|member_id| NewConversationMember {
-                            conversation_id: conversation.id,
-                            user_id: member_id,
-                            role: "member".to_string(),
-                        }),
-                );
-                diesel::insert_into(conversation_members::table)
-                    .values(&members)
-                    .execute(conn)
-                    .await?;
+            let conversation: Conversation = diesel::insert_into(conversations::table)
+                .values(NewConversation {
+                    id: group_id,
+                    kind: "group".to_string(),
+                    creator_id: user_id,
+                    title: Some(title),
+                    access_policy: Some(access_policy.as_db_value().to_string()),
+                    password_hash,
+                    direct_user_low_id: None,
+                    direct_user_high_id: None,
+                    group_code: Some(group_code),
+                    legacy_group_code: None,
+                    avatar_key: None,
+                })
+                .returning(Conversation::as_returning())
+                .get_result(conn)
+                .await?;
+            let mut members = Vec::with_capacity(member_ids.len() + 1);
+            members.push(NewConversationMember {
+                conversation_id: conversation.id,
+                user_id,
+                role: "creator".to_string(),
+            });
+            members.extend(
+                member_ids
+                    .into_iter()
+                    .map(|member_id| NewConversationMember {
+                        conversation_id: conversation.id,
+                        user_id: member_id,
+                        role: "member".to_string(),
+                    }),
+            );
+            diesel::insert_into(conversation_members::table)
+                .values(&members)
+                .execute(conn)
+                .await?;
 
-                Ok(conversation)
-            }
-            .scope_boxed()
+            Ok(conversation)
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -777,19 +770,16 @@ async fn join_group_impl(
 ) -> ApiResult<ConversationResponse> {
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let (group, role): (Conversation, String) = conn
-        .transaction(|conn| {
-            async move {
-                let group = load_group_for_update(conn, group_id).await?;
+        .transaction(async move |conn| {
+            let group = load_group_for_update(conn, group_id).await?;
 
-                if let Some(role) = group_member_role(conn, group_id, user_id).await? {
-                    return Ok((group, role));
-                }
-                authorize_group_admission(conn, &group, user_id, request.password).await?;
-                add_member(conn, group_id, user_id).await?;
-
-                Ok((group, "member".to_string()))
+            if let Some(role) = group_member_role(conn, group_id, user_id).await? {
+                return Ok((group, role));
             }
-            .scope_boxed()
+            authorize_group_admission(conn, &group, user_id, request.password).await?;
+            add_member(conn, group_id, user_id).await?;
+
+            Ok((group, "member".to_string()))
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -863,39 +853,33 @@ async fn update_group_impl(
     let password_supplied = request.password.is_some();
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let (updated, role): (Conversation, String) = conn
-        .transaction(|conn| {
-            async move {
-                let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
-                let current_policy = group_policy(&group)?;
-                let access_policy = validate_group_update_request(
-                    current_policy,
-                    requested_policy,
-                    password_supplied,
-                )?;
-                let title = title.unwrap_or_else(|| {
-                    group
-                        .title
-                        .expect("persisted groups are constrained to have titles")
-                });
-                let password_hash = if access_policy == GroupAccessPolicy::Password {
-                    password_hash.or(group.password_hash)
-                } else {
-                    None
-                };
-                let updated: Conversation = diesel::update(conversations::table.find(group_id))
-                    .set((
-                        conversations::title.eq(title),
-                        conversations::access_policy.eq(access_policy.as_db_value()),
-                        conversations::password_hash.eq(password_hash),
-                        conversations::updated_at.eq(Utc::now()),
-                    ))
-                    .returning(Conversation::as_returning())
-                    .get_result(conn)
-                    .await?;
+        .transaction(async move |conn| {
+            let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
+            let current_policy = group_policy(&group)?;
+            let access_policy =
+                validate_group_update_request(current_policy, requested_policy, password_supplied)?;
+            let title = title.unwrap_or_else(|| {
+                group
+                    .title
+                    .expect("persisted groups are constrained to have titles")
+            });
+            let password_hash = if access_policy == GroupAccessPolicy::Password {
+                password_hash.or(group.password_hash)
+            } else {
+                None
+            };
+            let updated: Conversation = diesel::update(conversations::table.find(group_id))
+                .set((
+                    conversations::title.eq(title),
+                    conversations::access_policy.eq(access_policy.as_db_value()),
+                    conversations::password_hash.eq(password_hash),
+                    conversations::updated_at.eq(Utc::now()),
+                ))
+                .returning(Conversation::as_returning())
+                .get_result(conn)
+                .await?;
 
-                Ok((updated, role))
-            }
-            .scope_boxed()
+            Ok((updated, role))
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -914,22 +898,19 @@ async fn add_group_member(
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let (group, role): (Conversation, String) = conn
-        .transaction(|conn| {
-            async move {
-                let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
-                ensure_user_exists(conn, request.user_id).await?;
+        .transaction(async move |conn| {
+            let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
+            ensure_user_exists(conn, request.user_id).await?;
 
-                if group_member_role(conn, group_id, request.user_id)
-                    .await?
-                    .is_none()
-                {
-                    authorize_admin_addition(conn, &group, request.user_id).await?;
-                    add_member(conn, group_id, request.user_id).await?;
-                }
-
-                Ok((group, role))
+            if group_member_role(conn, group_id, request.user_id)
+                .await?
+                .is_none()
+            {
+                authorize_admin_addition(conn, &group, request.user_id).await?;
+                add_member(conn, group_id, request.user_id).await?;
             }
-            .scope_boxed()
+
+            Ok((group, role))
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -947,36 +928,31 @@ async fn remove_group_member(
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let room_ids = conn
-        .transaction(|conn| {
-            async move {
-                let (group, _) = require_group_admin_for_update(conn, group_id, user_id).await?;
-                if member_id == group.creator_id {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "The group creator cannot be removed".to_string(),
-                    )
-                        .into());
-                }
-                let deleted = diesel::delete(
-                    conversation_members::table
-                        .filter(conversation_members::conversation_id.eq(group_id))
-                        .filter(conversation_members::user_id.eq(member_id)),
+        .transaction(async move |conn| {
+            let (group, _) = require_group_admin_for_update(conn, group_id, user_id).await?;
+            if member_id == group.creator_id {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "The group creator cannot be removed".to_string(),
                 )
+                    .into());
+            }
+            let deleted = diesel::delete(
+                conversation_members::table
+                    .filter(conversation_members::conversation_id.eq(group_id))
+                    .filter(conversation_members::user_id.eq(member_id)),
+            )
+            .execute(conn)
+            .await?;
+            if deleted == 0 {
+                return Err((StatusCode::NOT_FOUND, "Group member not found".to_string()).into());
+            }
+            let room_ids = revoke_group_call_memberships(conn, group_id, member_id).await?;
+            diesel::update(conversations::table.find(group_id))
+                .set(conversations::updated_at.eq(Utc::now()))
                 .execute(conn)
                 .await?;
-                if deleted == 0 {
-                    return Err(
-                        (StatusCode::NOT_FOUND, "Group member not found".to_string()).into(),
-                    );
-                }
-                let room_ids = revoke_group_call_memberships(conn, group_id, member_id).await?;
-                diesel::update(conversations::table.find(group_id))
-                    .set(conversations::updated_at.eq(Utc::now()))
-                    .execute(conn)
-                    .await?;
-                Ok(room_ids)
-            }
-            .scope_boxed()
+            Ok(room_ids)
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -996,56 +972,53 @@ async fn leave_group(
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let room_ids = conn
-        .transaction(|conn| {
-            async move {
-                let group = load_group_for_update(conn, group_id).await?;
-                if group.creator_id == user_id {
-                    // The owner can leave too: the group passes to the next person in line.
-                    let members: Vec<(Uuid, String, DateTime<Utc>)> = conversation_members::table
-                        .filter(conversation_members::conversation_id.eq(group_id))
-                        .select((
-                            conversation_members::user_id,
-                            conversation_members::role,
-                            conversation_members::joined_at,
-                        ))
-                        .load(conn)
-                        .await?;
-                    let successor = group_successor(&members, user_id).ok_or((
-                        StatusCode::CONFLICT,
-                        "You are the only member. Remove the group instead.".to_string(),
-                    ))?;
-                    diesel::update(conversations::table.find(group_id))
-                        .set(conversations::creator_id.eq(successor))
-                        .execute(conn)
-                        .await?;
-                    diesel::update(
-                        conversation_members::table
-                            .filter(conversation_members::conversation_id.eq(group_id))
-                            .filter(conversation_members::user_id.eq(successor)),
-                    )
-                    .set(conversation_members::role.eq("creator"))
+        .transaction(async move |conn| {
+            let group = load_group_for_update(conn, group_id).await?;
+            if group.creator_id == user_id {
+                // The owner can leave too: the group passes to the next person in line.
+                let members: Vec<(Uuid, String, DateTime<Utc>)> = conversation_members::table
+                    .filter(conversation_members::conversation_id.eq(group_id))
+                    .select((
+                        conversation_members::user_id,
+                        conversation_members::role,
+                        conversation_members::joined_at,
+                    ))
+                    .load(conn)
+                    .await?;
+                let successor = group_successor(&members, user_id).ok_or((
+                    StatusCode::CONFLICT,
+                    "You are the only member. Remove the group instead.".to_string(),
+                ))?;
+                diesel::update(conversations::table.find(group_id))
+                    .set(conversations::creator_id.eq(successor))
                     .execute(conn)
                     .await?;
-                }
-                let deleted = diesel::delete(
+                diesel::update(
                     conversation_members::table
                         .filter(conversation_members::conversation_id.eq(group_id))
-                        .filter(conversation_members::user_id.eq(user_id)),
+                        .filter(conversation_members::user_id.eq(successor)),
                 )
+                .set(conversation_members::role.eq("creator"))
                 .execute(conn)
                 .await?;
-                if deleted == 0 {
-                    return Err((
-                        StatusCode::NOT_FOUND,
-                        "Group membership not found".to_string(),
-                    )
-                        .into());
-                }
-                let room_ids = revoke_group_call_memberships(conn, group_id, user_id).await?;
-                touch_group(conn, group_id).await?;
-                Ok(room_ids)
             }
-            .scope_boxed()
+            let deleted = diesel::delete(
+                conversation_members::table
+                    .filter(conversation_members::conversation_id.eq(group_id))
+                    .filter(conversation_members::user_id.eq(user_id)),
+            )
+            .execute(conn)
+            .await?;
+            if deleted == 0 {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "Group membership not found".to_string(),
+                )
+                    .into());
+            }
+            let room_ids = revoke_group_call_memberships(conn, group_id, user_id).await?;
+            touch_group(conn, group_id).await?;
+            Ok(room_ids)
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -1087,61 +1060,58 @@ async fn delete_group(
         ),
         ConversationError,
     > = conn
-        .transaction(|conn| {
-            async move {
-                let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
-                if !can_delete_group(&role) {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "Group admin access is required".to_string(),
-                    )
-                        .into());
-                }
-                let member_ids = group_member_ids(conn, group_id).await?;
-                let call_recipients = call_session_members::table
-                    .inner_join(call_sessions::table)
-                    .filter(call_sessions::conversation_id.eq(group_id))
-                    .select(call_session_members::user_id)
-                    .distinct()
-                    .load::<Uuid>(conn)
-                    .await?;
-                let sfu_room_ids = call_sessions::table
-                    .filter(call_sessions::conversation_id.eq(group_id))
-                    .select(call_sessions::sfu_room_id)
-                    .load::<String>(conn)
-                    .await?;
-                let attachment_keys = conversation_message_attachments::table
-                    .inner_join(
-                        conversation_messages::table.on(conversation_messages::sequence
-                            .eq(conversation_message_attachments::message_sequence)),
-                    )
-                    .filter(conversation_messages::conversation_id.eq(group_id))
-                    .select(conversation_message_attachments::storage_key)
-                    .load::<String>(conn)
-                    .await?;
-                let tombstones = sfu_room_ids
-                    .iter()
-                    .map(|sfu_room_id| NewRevokedSfuRoom { sfu_room_id })
-                    .collect::<Vec<_>>();
-                if !tombstones.is_empty() {
-                    diesel::insert_into(revoked_sfu_rooms::table)
-                        .values(&tombstones)
-                        .on_conflict_do_nothing()
-                        .execute(conn)
-                        .await?;
-                }
-                diesel::delete(conversations::table.find(group_id))
+        .transaction(async move |conn| {
+            let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
+            if !can_delete_group(&role) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Group admin access is required".to_string(),
+                )
+                    .into());
+            }
+            let member_ids = group_member_ids(conn, group_id).await?;
+            let call_recipients = call_session_members::table
+                .inner_join(call_sessions::table)
+                .filter(call_sessions::conversation_id.eq(group_id))
+                .select(call_session_members::user_id)
+                .distinct()
+                .load::<Uuid>(conn)
+                .await?;
+            let sfu_room_ids = call_sessions::table
+                .filter(call_sessions::conversation_id.eq(group_id))
+                .select(call_sessions::sfu_room_id)
+                .load::<String>(conn)
+                .await?;
+            let attachment_keys = conversation_message_attachments::table
+                .inner_join(
+                    conversation_messages::table.on(conversation_messages::sequence
+                        .eq(conversation_message_attachments::message_sequence)),
+                )
+                .filter(conversation_messages::conversation_id.eq(group_id))
+                .select(conversation_message_attachments::storage_key)
+                .load::<String>(conn)
+                .await?;
+            let tombstones = sfu_room_ids
+                .iter()
+                .map(|sfu_room_id| NewRevokedSfuRoom { sfu_room_id })
+                .collect::<Vec<_>>();
+            if !tombstones.is_empty() {
+                diesel::insert_into(revoked_sfu_rooms::table)
+                    .values(&tombstones)
+                    .on_conflict_do_nothing()
                     .execute(conn)
                     .await?;
-                Ok((
-                    member_ids,
-                    call_recipients,
-                    sfu_room_ids,
-                    group.avatar_key,
-                    attachment_keys,
-                ))
             }
-            .scope_boxed()
+            diesel::delete(conversations::table.find(group_id))
+                .execute(conn)
+                .await?;
+            Ok((
+                member_ids,
+                call_recipients,
+                sfu_room_ids,
+                group.avatar_key,
+                attachment_keys,
+            ))
         })
         .await;
     let (member_ids, call_recipients, sfu_room_ids, avatar_key, attachment_keys) =
@@ -1202,22 +1172,19 @@ async fn remove_group_avatar(
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let avatar_key = conn
-        .transaction(|conn| {
-            async move {
-                let (group, _) = require_group_admin_for_update(conn, group_id, user_id).await?;
-                let Some(avatar_key) = group.avatar_key else {
-                    return Ok(None);
-                };
-                diesel::update(conversations::table.find(group_id))
-                    .set((
-                        conversations::avatar_key.eq(None::<String>),
-                        conversations::updated_at.eq(Utc::now()),
-                    ))
-                    .execute(conn)
-                    .await?;
-                Ok(Some(avatar_key))
-            }
-            .scope_boxed()
+        .transaction(async move |conn| {
+            let (group, _) = require_group_admin_for_update(conn, group_id, user_id).await?;
+            let Some(avatar_key) = group.avatar_key else {
+                return Ok(None);
+            };
+            diesel::update(conversations::table.find(group_id))
+                .set((
+                    conversations::avatar_key.eq(None::<String>),
+                    conversations::updated_at.eq(Utc::now()),
+                ))
+                .execute(conn)
+                .await?;
+            Ok(Some(avatar_key))
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -1266,21 +1233,18 @@ async fn upload_group_avatar(
     };
     let stored_key = key.clone();
     let update_result: Result<(Conversation, String, Option<String>), ConversationError> = conn
-        .transaction(|conn| {
-            async move {
-                let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
-                let previous_avatar_key = group.avatar_key;
-                let updated: Conversation = diesel::update(conversations::table.find(group_id))
-                    .set((
-                        conversations::avatar_key.eq(Some(&stored_key)),
-                        conversations::updated_at.eq(Utc::now()),
-                    ))
-                    .returning(Conversation::as_returning())
-                    .get_result(conn)
-                    .await?;
-                Ok((updated, role, previous_avatar_key))
-            }
-            .scope_boxed()
+        .transaction(async move |conn| {
+            let (group, role) = require_group_admin_for_update(conn, group_id, user_id).await?;
+            let previous_avatar_key = group.avatar_key;
+            let updated: Conversation = diesel::update(conversations::table.find(group_id))
+                .set((
+                    conversations::avatar_key.eq(Some(&stored_key)),
+                    conversations::updated_at.eq(Utc::now()),
+                ))
+                .returning(Conversation::as_returning())
+                .get_result(conn)
+                .await?;
+            Ok((updated, role, previous_avatar_key))
         })
         .await;
     let (updated, role, previous_avatar_key) = match update_result {
@@ -1355,38 +1319,35 @@ async fn update_group_member_role(
 ) -> EmptyResult {
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
-    conn.transaction(|conn| {
-        async move {
-            let group = load_group_for_update(conn, group_id).await?;
-            if group.creator_id != user_id {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    "Only the group creator can change admin roles".to_string(),
-                )
-                    .into());
-            }
-            if member_id == group.creator_id {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "The group creator role cannot be changed".to_string(),
-                )
-                    .into());
-            }
-            let updated = diesel::update(
-                conversation_members::table
-                    .filter(conversation_members::conversation_id.eq(group_id))
-                    .filter(conversation_members::user_id.eq(member_id)),
+    conn.transaction(async move |conn| {
+        let group = load_group_for_update(conn, group_id).await?;
+        if group.creator_id != user_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Only the group creator can change admin roles".to_string(),
             )
-            .set(conversation_members::role.eq(request.role.as_db_value()))
-            .execute(conn)
-            .await?;
-            if updated == 0 {
-                return Err((StatusCode::NOT_FOUND, "Group member not found".to_string()).into());
-            }
-            touch_group(conn, group_id).await?;
-            Ok(())
+                .into());
         }
-        .scope_boxed()
+        if member_id == group.creator_id {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "The group creator role cannot be changed".to_string(),
+            )
+                .into());
+        }
+        let updated = diesel::update(
+            conversation_members::table
+                .filter(conversation_members::conversation_id.eq(group_id))
+                .filter(conversation_members::user_id.eq(member_id)),
+        )
+        .set(conversation_members::role.eq(request.role.as_db_value()))
+        .execute(conn)
+        .await?;
+        if updated == 0 {
+            return Err((StatusCode::NOT_FOUND, "Group member not found".to_string()).into());
+        }
+        touch_group(conn, group_id).await?;
+        Ok(())
     })
     .await
     .map_err(ConversationError::into_api_error)?;
@@ -1430,13 +1391,10 @@ async fn open_direct_conversation(
 
     if are_accepted_friends(&mut conn, user_id, target_id).await? {
         let conversation = conn
-            .transaction(|conn| {
-                async move {
-                    let conversation = ensure_direct_conversation(conn, user_id, target_id).await?;
-                    resolve_pending_direct_request(conn, user_id, target_id).await?;
-                    Ok(conversation)
-                }
-                .scope_boxed()
+            .transaction(async move |conn| {
+                let conversation = ensure_direct_conversation(conn, user_id, target_id).await?;
+                resolve_pending_direct_request(conn, user_id, target_id).await?;
+                Ok(conversation)
             })
             .await
             .map_err(ConversationError::into_api_error)?;
@@ -1563,46 +1521,40 @@ async fn respond_to_direct_message_request(
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let (direct_request, conversation): (DirectMessageRequest, Option<Conversation>) = conn
-        .transaction(|conn| {
-            async move {
-                let status = if request.accept {
-                    "accepted"
-                } else {
-                    "declined"
-                };
-                let direct_request: DirectMessageRequest = diesel::update(
-                    direct_message_requests::table
-                        .filter(direct_message_requests::id.eq(request_id))
-                        .filter(direct_message_requests::recipient_id.eq(user_id))
-                        .filter(direct_message_requests::status.eq("pending")),
-                )
-                .set((
-                    direct_message_requests::status.eq(status),
-                    direct_message_requests::updated_at.eq(Utc::now()),
-                ))
-                .returning(DirectMessageRequest::as_returning())
-                .get_result(conn)
-                .await
-                .map_err(|error| match error {
-                    diesel::result::Error::NotFound => (
-                        StatusCode::NOT_FOUND,
-                        "Direct-message request is no longer available".to_string(),
-                    ),
-                    _ => internal_error(error),
-                })?;
+        .transaction(async move |conn| {
+            let status = if request.accept {
+                "accepted"
+            } else {
+                "declined"
+            };
+            let direct_request: DirectMessageRequest = diesel::update(
+                direct_message_requests::table
+                    .filter(direct_message_requests::id.eq(request_id))
+                    .filter(direct_message_requests::recipient_id.eq(user_id))
+                    .filter(direct_message_requests::status.eq("pending")),
+            )
+            .set((
+                direct_message_requests::status.eq(status),
+                direct_message_requests::updated_at.eq(Utc::now()),
+            ))
+            .returning(DirectMessageRequest::as_returning())
+            .get_result(conn)
+            .await
+            .map_err(|error| match error {
+                diesel::result::Error::NotFound => (
+                    StatusCode::NOT_FOUND,
+                    "Direct-message request is no longer available".to_string(),
+                ),
+                _ => internal_error(error),
+            })?;
 
-                let conversation = if request.accept {
-                    Some(
-                        ensure_direct_conversation(conn, user_id, direct_request.requester_id)
-                            .await?,
-                    )
-                } else {
-                    None
-                };
+            let conversation = if request.accept {
+                Some(ensure_direct_conversation(conn, user_id, direct_request.requester_id).await?)
+            } else {
+                None
+            };
 
-                Ok((direct_request, conversation))
-            }
-            .scope_boxed()
+            Ok((direct_request, conversation))
         })
         .await
         .map_err(ConversationError::into_api_error)?;
@@ -2457,9 +2409,8 @@ pub(super) async fn hash_group_password(
         return Ok(None);
     };
     let password_hash = tokio::task::spawn_blocking(move || {
-        let salt = SaltString::generate(&mut OsRng);
         Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
+            .hash_password(password.as_bytes())
             .map(|hash| hash.to_string())
             .map_err(internal_error)
     })

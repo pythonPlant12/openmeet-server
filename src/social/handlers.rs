@@ -10,9 +10,7 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use diesel::prelude::*;
 use diesel::sql_types::Uuid as SqlUuid;
-use diesel_async::{
-    AsyncConnection, AsyncPgConnection, RunQueryDsl, scoped_futures::ScopedFutureExt,
-};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -570,27 +568,24 @@ pub async fn create_friend_request(
     }
 
     let result = conn
-        .transaction(|conn| {
-            async move {
-                let friendship: Friendship = diesel::insert_into(friendships::table)
-                    .values(NewFriendship {
-                        requester_id: user_id,
-                        addressee_id: target.id,
-                    })
-                    .returning(Friendship::as_returning())
-                    .get_result(conn)
-                    .await?;
-                create_notification(
-                    conn,
-                    target.id,
-                    user_id,
-                    "friendRequest",
-                    json!({ "friendshipId": friendship.id }),
-                )
+        .transaction(async move |conn| {
+            let friendship: Friendship = diesel::insert_into(friendships::table)
+                .values(NewFriendship {
+                    requester_id: user_id,
+                    addressee_id: target.id,
+                })
+                .returning(Friendship::as_returning())
+                .get_result(conn)
                 .await?;
-                Ok(())
-            }
-            .scope_boxed()
+            create_notification(
+                conn,
+                target.id,
+                user_id,
+                "friendRequest",
+                json!({ "friendshipId": friendship.id }),
+            )
+            .await?;
+            Ok(())
         })
         .await;
 
@@ -664,48 +659,45 @@ pub async fn delete_friendship(
     let user_id = extract_user_id(&state.jwt, &headers)?;
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let friendship: Friendship = conn
-        .transaction(|conn| {
-            async move {
-                let friendship: Friendship = diesel::delete(
-                    friendships::table
-                        .filter(friendships::id.eq(friendship_id))
-                        .filter(
-                            friendships::requester_id
-                                .eq(user_id)
-                                .or(friendships::addressee_id.eq(user_id)),
-                        ),
-                )
-                .returning(Friendship::as_returning())
-                .get_result(conn)
-                .await?;
-                if friendship.status == "accepted" {
-                    let recipient_id = if friendship.requester_id == user_id {
-                        friendship.addressee_id
-                    } else {
-                        friendship.requester_id
-                    };
-                    create_notification(
-                        conn,
-                        recipient_id,
-                        user_id,
-                        "friendRemoved",
-                        json!({ "friendshipId": friendship.id }),
-                    )
-                    .await?;
+        .transaction(async move |conn| {
+            let friendship: Friendship = diesel::delete(
+                friendships::table
+                    .filter(friendships::id.eq(friendship_id))
+                    .filter(
+                        friendships::requester_id
+                            .eq(user_id)
+                            .or(friendships::addressee_id.eq(user_id)),
+                    ),
+            )
+            .returning(Friendship::as_returning())
+            .get_result(conn)
+            .await?;
+            if friendship.status == "accepted" {
+                let recipient_id = if friendship.requester_id == user_id {
+                    friendship.addressee_id
                 } else {
-                    diesel::delete(
-                        notifications::table
-                            .filter(notifications::recipient_id.eq(friendship.addressee_id))
-                            .filter(notifications::actor_id.eq(friendship.requester_id))
-                            .filter(notifications::kind.eq("friendRequest"))
-                            .filter(notifications::read_at.is_null()),
-                    )
-                    .execute(conn)
-                    .await?;
-                }
-                Ok(friendship)
+                    friendship.requester_id
+                };
+                create_notification(
+                    conn,
+                    recipient_id,
+                    user_id,
+                    "friendRemoved",
+                    json!({ "friendshipId": friendship.id }),
+                )
+                .await?;
+            } else {
+                diesel::delete(
+                    notifications::table
+                        .filter(notifications::recipient_id.eq(friendship.addressee_id))
+                        .filter(notifications::actor_id.eq(friendship.requester_id))
+                        .filter(notifications::kind.eq("friendRequest"))
+                        .filter(notifications::read_at.is_null()),
+                )
+                .execute(conn)
+                .await?;
             }
-            .scope_boxed()
+            Ok(friendship)
         })
         .await
         .map_err(|error: diesel::result::Error| match error {

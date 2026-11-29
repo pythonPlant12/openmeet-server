@@ -7,9 +7,7 @@ use std::collections::HashSet;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
-use diesel_async::{
-    AsyncConnection, AsyncPgConnection, RunQueryDsl, scoped_futures::ScopedFutureExt,
-};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use crate::{
@@ -55,7 +53,7 @@ pub async fn delete_account(state: &AppState, user_id: Uuid) -> Result<(), (Stat
     }
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let deleted = conn
-        .transaction(|conn| delete_account_rows(conn, user_id).scope_boxed())
+        .transaction(async move |conn| delete_account_rows(conn, user_id).await)
         .await
         .map_err(ConversationError::into_api_error)?;
 

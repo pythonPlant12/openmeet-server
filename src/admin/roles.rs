@@ -7,9 +7,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use diesel::{dsl::count_star, prelude::*};
-use diesel_async::{
-    AsyncConnection, AsyncPgConnection, RunQueryDsl, scoped_futures::ScopedFutureExt,
-};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
 
 use super::{ApiResult, authorize, forbidden_message, internal_error};
@@ -112,18 +110,15 @@ pub(super) async fn create_role(
     }
 
     let role_name = name.clone();
-    conn.transaction(|conn| {
-        async move {
-            diesel::insert_into(roles::table)
-                .values((
-                    roles::name.eq(&role_name),
-                    roles::description.eq(&description),
-                ))
-                .execute(conn)
-                .await?;
-            replace_permissions(conn, &role_name, &permissions).await
-        }
-        .scope_boxed()
+    conn.transaction(async move |conn| {
+        diesel::insert_into(roles::table)
+            .values((
+                roles::name.eq(&role_name),
+                roles::description.eq(&description),
+            ))
+            .execute(conn)
+            .await?;
+        replace_permissions(conn, &role_name, &permissions).await
     })
     .await
     .map_err(|error| match error {
@@ -185,24 +180,21 @@ pub(super) async fn update_role(
     }
 
     let role_name = name.clone();
-    conn.transaction(|conn| {
-        async move {
-            if let Some(description) = &description {
-                diesel::update(roles::table.find(&role_name))
-                    .set(roles::description.eq(description))
-                    .execute(conn)
-                    .await?;
-            }
-            if let Some(permissions) = &permissions {
-                replace_permissions(conn, &role_name, permissions).await?;
-            }
+    conn.transaction(async move |conn| {
+        if let Some(description) = &description {
             diesel::update(roles::table.find(&role_name))
-                .set(roles::updated_at.eq(Utc::now()))
+                .set(roles::description.eq(description))
                 .execute(conn)
-                .await
-                .map(|_| ())
+                .await?;
         }
-        .scope_boxed()
+        if let Some(permissions) = &permissions {
+            replace_permissions(conn, &role_name, permissions).await?;
+        }
+        diesel::update(roles::table.find(&role_name))
+            .set(roles::updated_at.eq(Utc::now()))
+            .execute(conn)
+            .await
+            .map(|_| ())
     })
     .await
     .map_err(internal_error)?;

@@ -14,9 +14,7 @@ use diesel::{
     sql_query,
     sql_types::{Bool, Nullable, Text, Uuid as SqlUuid},
 };
-use diesel_async::{
-    AsyncConnection, AsyncPgConnection, RunQueryDsl, scoped_futures::ScopedFutureExt,
-};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use crate::{
@@ -223,106 +221,103 @@ pub async fn start_call_session(
         Option<String>,
         bool,
     ) = conn
-        .transaction(|conn| {
-            async move {
-                let conversation = load_conversation_for_update(conn, conversation_id).await?;
-                let participant_ids = snapshot_participants(conn, &conversation, user_id).await?;
+        .transaction(async move |conn| {
+            let conversation = load_conversation_for_update(conn, conversation_id).await?;
+            let participant_ids = snapshot_participants(conn, &conversation, user_id).await?;
 
-                expire_call_sessions(conn, now).await?;
-                // A call whose meeting has ended no longer blocks a new one.
-                diesel::update(
-                    call_sessions::table
-                        .filter(call_sessions::conversation_id.eq(conversation_id))
-                        .filter(call_sessions::status.eq("active"))
-                        .filter(call_room_ended()),
-                )
-                .set(call_sessions::status.eq("expired"))
-                .execute(conn)
-                .await?;
-                let live_session: Option<CallSession> = call_sessions::table
+            expire_call_sessions(conn, now).await?;
+            // A call whose meeting has ended no longer blocks a new one.
+            diesel::update(
+                call_sessions::table
                     .filter(call_sessions::conversation_id.eq(conversation_id))
                     .filter(call_sessions::status.eq("active"))
-                    .for_update()
-                    .select(CallSession::as_select())
-                    .first(conn)
+                    .filter(call_room_ended()),
+            )
+            .set(call_sessions::status.eq("expired"))
+            .execute(conn)
+            .await?;
+            let live_session: Option<CallSession> = call_sessions::table
+                .filter(call_sessions::conversation_id.eq(conversation_id))
+                .filter(call_sessions::status.eq("active"))
+                .for_update()
+                .select(CallSession::as_select())
+                .first(conn)
+                .await
+                .optional()?;
+            let member_status = match &live_session {
+                Some(live) => call_session_members::table
+                    .filter(call_session_members::call_session_id.eq(live.id))
+                    .filter(call_session_members::user_id.eq(user_id))
+                    .select(call_session_members::status)
+                    .first::<String>(conn)
                     .await
-                    .optional()?;
-                let member_status = match &live_session {
-                    Some(live) => call_session_members::table
-                        .filter(call_session_members::call_session_id.eq(live.id))
-                        .filter(call_session_members::user_id.eq(user_id))
-                        .select(call_session_members::status)
-                        .first::<String>(conn)
-                        .await
-                        .optional()?,
-                    None => None,
-                };
-                // The live call is joined silently: the caller becomes accepted and nobody is rung again.
-                if let Some(live) = live_session {
-                    match classify_call_session_start(true, member_status.as_deref()) {
-                        CallSessionStart::Joined(JoinedMemberChange::Insert) => {
-                            diesel::insert_into(call_session_members::table)
-                                .values(NewCallSessionMember {
-                                    call_session_id: live.id,
-                                    user_id,
-                                    status: "accepted".to_string(),
-                                    responded_at: Some(now),
-                                })
-                                .execute(conn)
-                                .await?;
-                        }
-                        CallSessionStart::Joined(JoinedMemberChange::Accept) => {
-                            diesel::update(
-                                call_session_members::table
-                                    .filter(call_session_members::call_session_id.eq(live.id))
-                                    .filter(call_session_members::user_id.eq(user_id)),
-                            )
-                            .set((
-                                call_session_members::status.eq("accepted"),
-                                call_session_members::responded_at.eq(Some(now)),
-                            ))
+                    .optional()?,
+                None => None,
+            };
+            // The live call is joined silently: the caller becomes accepted and nobody is rung again.
+            if let Some(live) = live_session {
+                match classify_call_session_start(true, member_status.as_deref()) {
+                    CallSessionStart::Joined(JoinedMemberChange::Insert) => {
+                        diesel::insert_into(call_session_members::table)
+                            .values(NewCallSessionMember {
+                                call_session_id: live.id,
+                                user_id,
+                                status: "accepted".to_string(),
+                                responded_at: Some(now),
+                            })
                             .execute(conn)
                             .await?;
-                        }
-                        CallSessionStart::Joined(JoinedMemberChange::Unchanged)
-                        | CallSessionStart::Created => {}
                     }
-                    let recipients = call_session_member_ids(conn, live.id).await?;
-                    return Ok((live, recipients, conversation.title, true));
+                    CallSessionStart::Joined(JoinedMemberChange::Accept) => {
+                        diesel::update(
+                            call_session_members::table
+                                .filter(call_session_members::call_session_id.eq(live.id))
+                                .filter(call_session_members::user_id.eq(user_id)),
+                        )
+                        .set((
+                            call_session_members::status.eq("accepted"),
+                            call_session_members::responded_at.eq(Some(now)),
+                        ))
+                        .execute(conn)
+                        .await?;
+                    }
+                    CallSessionStart::Joined(JoinedMemberChange::Unchanged)
+                    | CallSessionStart::Created => {}
                 }
-
-                let session: CallSession = diesel::insert_into(call_sessions::table)
-                    .values(NewCallSession {
-                        conversation_id,
-                        initiator_id: user_id,
-                        sfu_room_id: Uuid::new_v4().to_string(),
-                        expires_at: now + CALL_SESSION_TTL,
-                    })
-                    .returning(CallSession::as_returning())
-                    .get_result(conn)
-                    .await?;
-                let members = participant_ids
-                    .iter()
-                    .copied()
-                    .map(|participant_id| NewCallSessionMember {
-                        call_session_id: session.id,
-                        user_id: participant_id,
-                        status: if participant_id == user_id {
-                            "accepted".to_string()
-                        } else {
-                            "pending".to_string()
-                        },
-                        responded_at: (participant_id == user_id).then_some(now),
-                    })
-                    .collect::<Vec<_>>();
-                diesel::insert_into(call_session_members::table)
-                    .values(&members)
-                    .execute(conn)
-                    .await?;
-
-                Ok((session, participant_ids, conversation.title, false))
+                let recipients = call_session_member_ids(conn, live.id).await?;
+                return Ok((live, recipients, conversation.title, true));
             }
-            .scope_boxed()
+
+            let session: CallSession = diesel::insert_into(call_sessions::table)
+                .values(NewCallSession {
+                    conversation_id,
+                    initiator_id: user_id,
+                    sfu_room_id: Uuid::new_v4().to_string(),
+                    expires_at: now + CALL_SESSION_TTL,
+                })
+                .returning(CallSession::as_returning())
+                .get_result(conn)
+                .await?;
+            let members = participant_ids
+                .iter()
+                .copied()
+                .map(|participant_id| NewCallSessionMember {
+                    call_session_id: session.id,
+                    user_id: participant_id,
+                    status: if participant_id == user_id {
+                        "accepted".to_string()
+                    } else {
+                        "pending".to_string()
+                    },
+                    responded_at: (participant_id == user_id).then_some(now),
+                })
+                .collect::<Vec<_>>();
+            diesel::insert_into(call_session_members::table)
+                .values(&members)
+                .execute(conn)
+                .await?;
+
+            Ok((session, participant_ids, conversation.title, false))
         })
         .await
         .map_err(CallSessionError::into_api_error)?;
@@ -587,64 +582,61 @@ async fn respond_to_call_session(
     let now = Utc::now();
     let mut conn = state.pool.get().await.map_err(internal_error)?;
     let (room_id, recipients): (Option<String>, Vec<Uuid>) = conn
-        .transaction(|conn| {
-            async move {
-                expire_call_sessions(conn, now).await?;
-                let session: CallSession = call_sessions::table
-                    .find(call_session_id)
-                    .filter(call_sessions::status.eq("active"))
-                    .filter(call_sessions::expires_at.gt(now))
-                    .for_update()
-                    .select(CallSession::as_select())
-                    .first(conn)
-                    .await
-                    .map_err(|error| match error {
-                        diesel::result::Error::NotFound => CallSessionError::from((
-                            StatusCode::NOT_FOUND,
-                            "Call session is not available".to_string(),
-                        )),
-                        _ => CallSessionError::from(error),
-                    })?;
-                let member: CallSessionMember = call_session_members::table
-                    .filter(call_session_members::call_session_id.eq(call_session_id))
-                    .filter(call_session_members::user_id.eq(user_id))
-                    .filter(call_session_members::status.eq("pending"))
-                    .for_update()
-                    .select(CallSessionMember::as_select())
-                    .first(conn)
-                    .await
-                    .map_err(|error| match error {
-                        diesel::result::Error::NotFound => CallSessionError::from((
-                            StatusCode::NOT_FOUND,
-                            "Call session is not available".to_string(),
-                        )),
-                        _ => CallSessionError::from(error),
-                    })?;
-                let recipients = call_session_member_ids(conn, call_session_id).await?;
-                let status = if request.accept {
-                    "accepted"
-                } else {
-                    "declined"
-                };
-                diesel::update(
-                    call_session_members::table
-                        .filter(call_session_members::call_session_id.eq(member.call_session_id))
-                        .filter(call_session_members::user_id.eq(member.user_id)),
-                )
-                .set((
-                    call_session_members::status.eq(status),
-                    call_session_members::responded_at.eq(Some(now)),
-                ))
-                .execute(conn)
-                .await?;
+        .transaction(async move |conn| {
+            expire_call_sessions(conn, now).await?;
+            let session: CallSession = call_sessions::table
+                .find(call_session_id)
+                .filter(call_sessions::status.eq("active"))
+                .filter(call_sessions::expires_at.gt(now))
+                .for_update()
+                .select(CallSession::as_select())
+                .first(conn)
+                .await
+                .map_err(|error| match error {
+                    diesel::result::Error::NotFound => CallSessionError::from((
+                        StatusCode::NOT_FOUND,
+                        "Call session is not available".to_string(),
+                    )),
+                    _ => CallSessionError::from(error),
+                })?;
+            let member: CallSessionMember = call_session_members::table
+                .filter(call_session_members::call_session_id.eq(call_session_id))
+                .filter(call_session_members::user_id.eq(user_id))
+                .filter(call_session_members::status.eq("pending"))
+                .for_update()
+                .select(CallSessionMember::as_select())
+                .first(conn)
+                .await
+                .map_err(|error| match error {
+                    diesel::result::Error::NotFound => CallSessionError::from((
+                        StatusCode::NOT_FOUND,
+                        "Call session is not available".to_string(),
+                    )),
+                    _ => CallSessionError::from(error),
+                })?;
+            let recipients = call_session_member_ids(conn, call_session_id).await?;
+            let status = if request.accept {
+                "accepted"
+            } else {
+                "declined"
+            };
+            diesel::update(
+                call_session_members::table
+                    .filter(call_session_members::call_session_id.eq(member.call_session_id))
+                    .filter(call_session_members::user_id.eq(member.user_id)),
+            )
+            .set((
+                call_session_members::status.eq(status),
+                call_session_members::responded_at.eq(Some(now)),
+            ))
+            .execute(conn)
+            .await?;
 
-                if request.accept {
-                    Ok((Some(session.sfu_room_id), recipients))
-                } else {
-                    Ok((None, recipients))
-                }
+            if request.accept {
+                Ok((Some(session.sfu_room_id), recipients))
+            } else {
+                Ok((None, recipients))
             }
-            .scope_boxed()
         })
         .await
         .map_err(CallSessionError::into_api_error)?;
