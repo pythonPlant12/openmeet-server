@@ -1,6 +1,6 @@
-# OpenMeet patch to webrtc-ice 0.17.1
+# OpenMeet patch to webrtc-ice 0.17.3
 
-Upstream webrtc-ice (0.17.1, and 0.17.2 at the time of writing) drops an ICE check that conflicts
+Upstream webrtc-ice (0.17.1 through 0.17.3) drops an ICE check that conflicts
 with its own role instead of resolving the conflict. RFC 8445 section 7.3.1.1 requires resolving it.
 Current Chrome resolves role conflicts by switching roles. After the SFU sends a renegotiation offer,
 the SFU and Chrome could end up in the same role. Neither side then nominated a pair, consent checks

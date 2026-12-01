@@ -1,0 +1,689 @@
+//! What other features use from conversations: the conversation JSON, which groups and group invitations
+//! answer with too, group avatar URLs, the access check for a conversation's messages and media, read
+//! progress, and every write that groups, messages, and account deletion make to the conversation tables.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use diesel::{
+    deserialize::QueryableByName,
+    dsl::{exists, not},
+    prelude::*,
+    sql_query,
+    sql_types::{Array, BigInt, Bool, Uuid as SqlUuid},
+};
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use serde::Serialize;
+use uuid::Uuid;
+
+use super::models::{Conversation, ConversationMember, NewConversation, NewConversationMember};
+use crate::{
+    auth::models::DELETED_USER_ID,
+    common::{ApiError, ApiResult},
+    rooms::calls::services::{LiveCallResponse, live_calls_for_conversations},
+    schema::{conversation_hidden_states, conversation_members, conversations},
+    social::groups::services::GroupAccessPolicy,
+};
+
+/// A conversation is a group or a direct conversation, stored in `conversations.kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ConversationKind {
+    Group,
+    Direct,
+}
+
+impl ConversationKind {
+    fn from_db_value(value: &str) -> Option<Self> {
+        match value {
+            "group" => Some(Self::Group),
+            "direct" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+
+    /// The kind of a stored conversation, or `None` for an unknown `conversations.kind` value.
+    pub(crate) fn of(conversation: &Conversation) -> Option<Self> {
+        Self::from_db_value(&conversation.kind)
+    }
+}
+
+/// One conversation as the signed-in user sees it. Groups and group invitations answer with this shape
+/// too, so it lives here rather than in the feature's private serializers: one type keeps the three
+/// responses from drifting apart.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConversationResponse {
+    pub(crate) id: Uuid,
+    pub(crate) kind: ConversationKind,
+    pub(crate) title: Option<String>,
+    pub(crate) access_policy: Option<GroupAccessPolicy>,
+    pub(crate) group_code: Option<String>,
+    pub(crate) avatar_url: Option<String>,
+    pub(crate) role: Option<String>,
+    pub(crate) other_user_id: Option<Uuid>,
+    pub(crate) message_count: i64,
+    pub(crate) unread_count: i64,
+    pub(crate) marked_unread: bool,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+    /// The conversation's live call, if any. Only members receive a conversation, so a person's calls with
+    /// others are never visible through it.
+    pub(crate) live_call: Option<LiveCallResponse>,
+}
+
+/// The conversation as `current_user_id` sees it, with `role` as their group role. Counts and the live
+/// call start empty; [`user_conversations`] fills them in. Fails with 403 when the user is not one of a
+/// direct conversation's two users.
+pub(crate) fn conversation_response(
+    conversation: &Conversation,
+    current_user_id: Uuid,
+    role: Option<String>,
+) -> ApiResult<ConversationResponse> {
+    let kind = ConversationKind::from_db_value(&conversation.kind)
+        .ok_or_else(|| ApiError::internal("invalid conversation kind"))?;
+    let access_policy = match conversation.access_policy.as_deref() {
+        Some(value) => Some(
+            GroupAccessPolicy::from_db_value(value)
+                .ok_or_else(|| ApiError::internal("invalid group access policy"))?,
+        ),
+        None => None,
+    };
+    let other_user_id = match kind {
+        ConversationKind::Group => None,
+        ConversationKind::Direct => match (
+            conversation.direct_user_low_id,
+            conversation.direct_user_high_id,
+        ) {
+            (Some(low_id), Some(high_id)) if low_id == current_user_id => Some(high_id),
+            (Some(low_id), Some(high_id)) if high_id == current_user_id => Some(low_id),
+            _ => return Err(ApiError::forbidden("Conversation access denied")),
+        },
+    };
+    Ok(ConversationResponse {
+        id: conversation.id,
+        kind,
+        title: conversation.title.clone(),
+        access_policy,
+        group_code: conversation.group_code.clone(),
+        avatar_url: group_avatar_url(conversation),
+        role,
+        other_user_id,
+        message_count: 0,
+        unread_count: 0,
+        marked_unread: false,
+        created_at: conversation.created_at,
+        updated_at: conversation.updated_at,
+        live_call: None,
+    })
+}
+
+/// The URL of a group's avatar, or `None` without one. The revision changes whenever the group does, so
+/// clients refetch a replaced avatar from the same route.
+pub(crate) fn group_avatar_url(conversation: &Conversation) -> Option<String> {
+    conversation
+        .avatar_key
+        .as_ref()
+        .map(|_| group_avatar_url_with_revision(conversation.id, conversation.updated_at))
+}
+
+/// The avatar URL of a group read without its whole row, such as a search result. Call it only for a group
+/// that has an avatar.
+pub(crate) fn group_avatar_url_with_revision(group_id: Uuid, updated_at: DateTime<Utc>) -> String {
+    format!(
+        "/social/conversations/groups/{group_id}/avatar?v={}",
+        updated_at.timestamp_micros()
+    )
+}
+
+/// The user's groups and the direct conversations they have not hidden, with message counts and live
+/// calls, most recently active first.
+pub(crate) async fn user_conversations(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+) -> ApiResult<Vec<ConversationResponse>> {
+    let memberships: Vec<ConversationMember> = conversation_members::table
+        .filter(conversation_members::user_id.eq(user_id))
+        .select(ConversationMember::as_select())
+        .load(conn)
+        .await?;
+    let member_roles = memberships
+        .iter()
+        .map(|member| (member.conversation_id, member.role.clone()))
+        .collect::<HashMap<_, _>>();
+    let group_ids = memberships
+        .iter()
+        .map(|member| member.conversation_id)
+        .collect::<Vec<_>>();
+
+    let mut groups: Vec<Conversation> = conversations::table
+        .filter(conversations::kind.eq("group"))
+        .filter(conversations::id.eq_any(group_ids))
+        .select(Conversation::as_select())
+        .load(conn)
+        .await?;
+    let mut direct: Vec<Conversation> = conversations::table
+        .filter(conversations::kind.eq("direct"))
+        .filter(not(exists(
+            conversation_hidden_states::table
+                .filter(conversation_hidden_states::conversation_id.eq(conversations::id))
+                .filter(conversation_hidden_states::user_id.eq(user_id)),
+        )))
+        .filter(
+            conversations::direct_user_low_id
+                .eq(user_id)
+                .or(conversations::direct_user_high_id.eq(user_id)),
+        )
+        .select(Conversation::as_select())
+        .load(conn)
+        .await?;
+
+    groups.append(&mut direct);
+    let mut response = groups
+        .iter()
+        .map(|conversation| {
+            conversation_response(
+                conversation,
+                user_id,
+                member_roles.get(&conversation.id).cloned(),
+            )
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    let conversation_ids = response
+        .iter()
+        .map(|conversation| conversation.id)
+        .collect::<Vec<_>>();
+    let message_counts = message_counts_for_conversations(conn, user_id, &conversation_ids).await?;
+    let mut live_calls = live_calls_for_conversations(conn, &conversation_ids, Utc::now()).await?;
+    for conversation in &mut response {
+        let counts = message_counts.get(&conversation.id);
+        conversation.message_count = counts.map(|counts| counts.message_count).unwrap_or(0);
+        conversation.unread_count = counts.map(|counts| counts.unread_count).unwrap_or(0);
+        conversation.marked_unread = counts.is_some_and(|counts| counts.marked_unread);
+        conversation.live_call = live_calls.remove(&conversation.id);
+    }
+    response.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    Ok(response)
+}
+
+#[derive(QueryableByName)]
+struct ConversationMessageCounts {
+    #[diesel(sql_type = SqlUuid)]
+    conversation_id: Uuid,
+    #[diesel(sql_type = BigInt)]
+    message_count: i64,
+    #[diesel(sql_type = BigInt)]
+    unread_count: i64,
+    #[diesel(sql_type = Bool)]
+    marked_unread: bool,
+}
+
+async fn message_counts_for_conversations(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    conversation_ids: &[Uuid],
+) -> QueryResult<HashMap<Uuid, ConversationMessageCounts>> {
+    if conversation_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let counts: Vec<ConversationMessageCounts> = sql_query(
+        "SELECT messages.conversation_id,
+                COUNT(*)::BIGINT AS message_count,
+                COUNT(*) FILTER (
+                    WHERE messages.sender_id <> $1
+                      AND messages.sequence > COALESCE(reads.last_read_sequence, 0)
+                )::BIGINT AS unread_count,
+                BOOL_OR(COALESCE(reads.marked_unread, FALSE)) AS marked_unread
+         FROM conversation_messages AS messages
+         LEFT JOIN conversation_read_states AS reads
+           ON reads.conversation_id = messages.conversation_id AND reads.user_id = $1
+         WHERE messages.conversation_id = ANY($2)
+         GROUP BY messages.conversation_id",
+    )
+    .bind::<SqlUuid, _>(user_id)
+    .bind::<Array<SqlUuid>, _>(conversation_ids.to_vec())
+    .load(conn)
+    .await?;
+
+    Ok(counts
+        .into_iter()
+        .map(|count| (count.conversation_id, count))
+        .collect())
+}
+
+/// Checks that the user may read and write the conversation: a member of a group, or one of the two users
+/// of a direct conversation. Fails with 404 for an unknown conversation and 403 otherwise.
+pub(crate) async fn authorize_conversation_access(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<()> {
+    let conversation: Conversation = conversations::table
+        .find(conversation_id)
+        .select(Conversation::as_select())
+        .first(conn)
+        .await
+        .map_err(ApiError::when_not_found("Conversation not found"))?;
+
+    match ConversationKind::of(&conversation) {
+        Some(ConversationKind::Group) => {
+            let is_member = conversation_members::table
+                .filter(conversation_members::conversation_id.eq(conversation_id))
+                .filter(conversation_members::user_id.eq(user_id))
+                .select(conversation_members::user_id)
+                .first::<Uuid>(conn)
+                .await
+                .optional()?
+                .is_some();
+            if is_member {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden("Conversation access denied"))
+            }
+        }
+        Some(ConversationKind::Direct)
+            if conversation.direct_user_low_id == Some(user_id)
+                || conversation.direct_user_high_id == Some(user_id) =>
+        {
+            Ok(())
+        }
+        Some(ConversationKind::Direct) => Err(ApiError::forbidden("Conversation access denied")),
+        None => Err(ApiError::internal("invalid conversation kind")),
+    }
+}
+
+/// Advances the user's read progress to `latest_sequence` and clears their unread flag. Read progress
+/// never moves back. The caller has authorized access to the conversation.
+pub(crate) async fn mark_read(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+    latest_sequence: i64,
+) -> QueryResult<()> {
+    sql_query(
+        "INSERT INTO conversation_read_states (conversation_id, user_id, last_read_sequence)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (conversation_id, user_id) DO UPDATE
+         SET last_read_sequence = GREATEST(
+                 conversation_read_states.last_read_sequence,
+                 EXCLUDED.last_read_sequence
+             ),
+             marked_unread = FALSE,
+             updated_at = NOW()",
+    )
+    .bind::<SqlUuid, _>(conversation_id)
+    .bind::<SqlUuid, _>(user_id)
+    .bind::<BigInt, _>(latest_sequence)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Moves the conversation to the top of every list after a new message, and shows it again to the
+/// participants other than the sender who hid it. The caller has authorized the sender.
+pub(crate) async fn bump_for_new_message(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    sender_id: Uuid,
+) -> QueryResult<()> {
+    touch(conn, conversation_id).await?;
+    diesel::delete(
+        conversation_hidden_states::table
+            .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
+            .filter(conversation_hidden_states::user_id.ne(sender_id)),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Marks the conversation as changed now, which also changes its group avatar URL's revision.
+pub(crate) async fn touch(conn: &mut AsyncPgConnection, conversation_id: Uuid) -> QueryResult<()> {
+    diesel::update(conversations::table.find(conversation_id))
+        .set(conversations::updated_at.eq(Utc::now()))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Creates a group with its creator in the `creator` role and `member_ids` as members. The caller has
+/// validated the group and authorized its members.
+pub(crate) async fn insert_group(
+    conn: &mut AsyncPgConnection,
+    group: NewConversation,
+    member_ids: &[Uuid],
+) -> QueryResult<Conversation> {
+    let conversation: Conversation = diesel::insert_into(conversations::table)
+        .values(group)
+        .returning(Conversation::as_returning())
+        .get_result(conn)
+        .await?;
+    let mut members = Vec::with_capacity(member_ids.len() + 1);
+    members.push(NewConversationMember {
+        conversation_id: conversation.id,
+        user_id: conversation.creator_id,
+        role: "creator".to_string(),
+    });
+    members.extend(member_ids.iter().map(|member_id| NewConversationMember {
+        conversation_id: conversation.id,
+        user_id: *member_id,
+        role: "member".to_string(),
+    }));
+    diesel::insert_into(conversation_members::table)
+        .values(&members)
+        .execute(conn)
+        .await?;
+    Ok(conversation)
+}
+
+/// Replaces a group's title, access policy, and password hash. The caller has authorized a group admin
+/// and validated the values.
+pub(crate) async fn update_group(
+    conn: &mut AsyncPgConnection,
+    group_id: Uuid,
+    title: String,
+    access_policy: GroupAccessPolicy,
+    password_hash: Option<String>,
+) -> QueryResult<Conversation> {
+    diesel::update(conversations::table.find(group_id))
+        .set((
+            conversations::title.eq(title),
+            conversations::access_policy.eq(access_policy.as_db_value()),
+            conversations::password_hash.eq(password_hash),
+            conversations::updated_at.eq(Utc::now()),
+        ))
+        .returning(Conversation::as_returning())
+        .get_result(conn)
+        .await
+}
+
+/// Sets or clears a group's avatar storage key. The caller has authorized a group admin and deletes the
+/// replaced file.
+pub(crate) async fn set_group_avatar(
+    conn: &mut AsyncPgConnection,
+    group_id: Uuid,
+    avatar_key: Option<&str>,
+) -> QueryResult<Conversation> {
+    diesel::update(conversations::table.find(group_id))
+        .set((
+            conversations::avatar_key.eq(avatar_key),
+            conversations::updated_at.eq(Utc::now()),
+        ))
+        .returning(Conversation::as_returning())
+        .get_result(conn)
+        .await
+}
+
+/// Adds the user to a group as a `member`. Does nothing to an existing member's role. The caller has
+/// authorized the admission.
+pub(crate) async fn add_member(
+    conn: &mut AsyncPgConnection,
+    group_id: Uuid,
+    user_id: Uuid,
+) -> QueryResult<()> {
+    diesel::insert_into(conversation_members::table)
+        .values(NewConversationMember {
+            conversation_id: group_id,
+            user_id,
+            role: "member".to_string(),
+        })
+        .on_conflict((
+            conversation_members::conversation_id,
+            conversation_members::user_id,
+        ))
+        .do_nothing()
+        .execute(conn)
+        .await?;
+    touch(conn, group_id).await
+}
+
+/// Removes the user from a group. Returns whether they were a member. The caller has authorized the
+/// removal and passed on the group first if the user created it.
+pub(crate) async fn remove_member(
+    conn: &mut AsyncPgConnection,
+    group_id: Uuid,
+    user_id: Uuid,
+) -> QueryResult<bool> {
+    let removed = diesel::delete(
+        conversation_members::table
+            .filter(conversation_members::conversation_id.eq(group_id))
+            .filter(conversation_members::user_id.eq(user_id)),
+    )
+    .execute(conn)
+    .await?;
+    if removed == 0 {
+        return Ok(false);
+    }
+    touch(conn, group_id).await?;
+    Ok(true)
+}
+
+/// Changes a group member's role. Returns whether the user is a member. The caller has authorized the
+/// change.
+pub(crate) async fn set_member_role(
+    conn: &mut AsyncPgConnection,
+    group_id: Uuid,
+    user_id: Uuid,
+    role: &str,
+) -> QueryResult<bool> {
+    let updated = diesel::update(
+        conversation_members::table
+            .filter(conversation_members::conversation_id.eq(group_id))
+            .filter(conversation_members::user_id.eq(user_id)),
+    )
+    .set(conversation_members::role.eq(role))
+    .execute(conn)
+    .await?;
+    if updated == 0 {
+        return Ok(false);
+    }
+    touch(conn, group_id).await?;
+    Ok(true)
+}
+
+/// Makes the next person in line the creator of a group its creator is leaving. Returns the new creator,
+/// or `None` with nothing changed when nobody else is a member. The caller holds the group's row lock.
+pub(crate) async fn pass_group_ownership(
+    conn: &mut AsyncPgConnection,
+    group_id: Uuid,
+    leaving_user_id: Uuid,
+) -> QueryResult<Option<Uuid>> {
+    let members = members_by_role(conn, group_id).await?;
+    let Some(successor) = group_successor(&members, leaving_user_id) else {
+        return Ok(None);
+    };
+    make_creator(conn, group_id, successor).await?;
+    Ok(Some(successor))
+}
+
+async fn members_by_role(
+    conn: &mut AsyncPgConnection,
+    group_id: Uuid,
+) -> QueryResult<Vec<(Uuid, String, DateTime<Utc>)>> {
+    conversation_members::table
+        .filter(conversation_members::conversation_id.eq(group_id))
+        .select((
+            conversation_members::user_id,
+            conversation_members::role,
+            conversation_members::joined_at,
+        ))
+        .load(conn)
+        .await
+}
+
+async fn make_creator(
+    conn: &mut AsyncPgConnection,
+    group_id: Uuid,
+    user_id: Uuid,
+) -> QueryResult<()> {
+    diesel::update(conversations::table.find(group_id))
+        .set(conversations::creator_id.eq(user_id))
+        .execute(conn)
+        .await?;
+    diesel::update(
+        conversation_members::table
+            .filter(conversation_members::conversation_id.eq(group_id))
+            .filter(conversation_members::user_id.eq(user_id)),
+    )
+    .set(conversation_members::role.eq("creator"))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Who owns a group after its owner leaves: the admin who joined first, otherwise the member who joined first.
+fn group_successor(members: &[(Uuid, String, DateTime<Utc>)], leaving: Uuid) -> Option<Uuid> {
+    let staying = || members.iter().filter(|(id, _, _)| *id != leaving);
+    staying()
+        .filter(|(_, role, _)| role == "admin")
+        .min_by_key(|(_, _, joined_at)| *joined_at)
+        .or_else(|| staying().min_by_key(|(_, _, joined_at)| *joined_at))
+        .map(|(id, _, _)| *id)
+}
+
+/// Deletes the conversations with their members, messages, read and hidden states, and calls, which the
+/// foreign keys cascade. Returns their group avatar storage keys for the caller to delete. The caller has
+/// authorized the deletion and has read whatever it needs from the cascaded rows.
+pub(crate) async fn delete_conversations(
+    conn: &mut AsyncPgConnection,
+    conversation_ids: &[Uuid],
+) -> QueryResult<Vec<String>> {
+    if conversation_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let avatar_keys =
+        diesel::delete(conversations::table.filter(conversations::id.eq_any(conversation_ids)))
+            .returning(conversations::avatar_key)
+            .get_results::<Option<String>>(conn)
+            .await?;
+    Ok(avatar_keys.into_iter().flatten().collect())
+}
+
+/// The user's conversations once their groups are passed on, for account deletion.
+pub(crate) struct ReleasedConversations {
+    /// Direct conversations and groups with no other member. They end with the account.
+    pub(crate) ended: Vec<Uuid>,
+    /// The groups that stay without the user.
+    pub(crate) kept_groups: Vec<Uuid>,
+    /// The other members of those conversations, whose conversation lists change.
+    pub(crate) recipients: HashSet<Uuid>,
+}
+
+/// First step of account deletion: passes on every group the user created to the next person in line, as
+/// when a creator leaves, and sorts the user's conversations into the ones that end with the account and
+/// the groups that stay. The caller deletes the ended ones with [`delete_conversations`] after reading
+/// what it needs from them. The caller has authorized the deletion and runs this in its transaction.
+pub(crate) async fn release_user_conversations(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+) -> QueryResult<ReleasedConversations> {
+    let mut ended: Vec<Uuid> = conversations::table
+        .filter(conversations::kind.eq("direct"))
+        .filter(
+            conversations::direct_user_low_id
+                .eq(user_id)
+                .or(conversations::direct_user_high_id.eq(user_id)),
+        )
+        .select(conversations::id)
+        .load(conn)
+        .await?;
+    let groups: Vec<(Uuid, Uuid)> = conversations::table
+        .inner_join(conversation_members::table)
+        .filter(conversations::kind.eq("group"))
+        .filter(conversation_members::user_id.eq(user_id))
+        .select((conversations::id, conversations::creator_id))
+        .for_update()
+        .load(conn)
+        .await?;
+    let mut kept_groups = Vec::new();
+    let mut recipients = HashSet::new();
+    for (group_id, creator_id) in groups {
+        let members = members_by_role(conn, group_id).await?;
+        let Some(successor) = group_successor(&members, user_id) else {
+            ended.push(group_id);
+            continue;
+        };
+        if creator_id == user_id {
+            make_creator(conn, group_id, successor).await?;
+        }
+        recipients.extend(members.iter().map(|(id, _, _)| *id));
+        kept_groups.push(group_id);
+    }
+    recipients.extend(
+        conversation_members::table
+            .filter(conversation_members::conversation_id.eq_any(&ended))
+            .select(conversation_members::user_id)
+            .load::<Uuid>(conn)
+            .await?,
+    );
+    recipients.remove(&user_id);
+    Ok(ReleasedConversations {
+        ended,
+        kept_groups,
+        recipients,
+    })
+}
+
+/// Last step of account deletion: groups that still name the user as creator after they left name the
+/// deleted-account placeholder, so the groups stay. The user's member rows, read and hidden states, and
+/// direct-message requests go with the `users` row through their foreign keys. The caller has authorized
+/// the deletion and runs this in its transaction.
+pub(crate) async fn delete_user_data(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+) -> QueryResult<()> {
+    diesel::update(conversations::table.filter(conversations::creator_id.eq(user_id)))
+        .set(conversations::creator_id.eq(DELETED_USER_ID))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, TimeZone, Utc};
+    use uuid::Uuid;
+
+    use super::{group_avatar_url_with_revision, group_successor};
+
+    #[test]
+    fn group_avatar_url_changes_revision_without_changing_route() {
+        let group_id = Uuid::new_v4();
+        let first_update = Utc.timestamp_micros(1_700_000_000_000_000).unwrap();
+        let second_update = first_update + Duration::microseconds(1);
+
+        let first = group_avatar_url_with_revision(group_id, first_update);
+        let second = group_avatar_url_with_revision(group_id, second_update);
+
+        assert_ne!(first, second);
+        assert!(first.starts_with(&format!(
+            "/social/conversations/groups/{group_id}/avatar?v="
+        )));
+        assert!(second.starts_with(&format!(
+            "/social/conversations/groups/{group_id}/avatar?v="
+        )));
+    }
+
+    #[test]
+    fn passes_a_group_to_the_earliest_admin_then_the_earliest_member() {
+        let at = |minutes: i64| chrono::DateTime::from_timestamp(minutes * 60, 0).unwrap();
+        let (owner, admin, early, late) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let members = vec![
+            (owner, "creator".to_string(), at(0)),
+            (late, "member".to_string(), at(9)),
+            (admin, "admin".to_string(), at(5)),
+            (early, "member".to_string(), at(1)),
+        ];
+        assert_eq!(group_successor(&members, owner), Some(admin));
+        assert_eq!(group_successor(&members[..2], owner), Some(late));
+        let with_early = vec![members[0].clone(), members[1].clone(), members[3].clone()];
+        assert_eq!(group_successor(&with_early, owner), Some(early));
+        assert_eq!(group_successor(&members[..1], owner), None);
+    }
+}

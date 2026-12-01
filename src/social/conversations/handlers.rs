@@ -1,0 +1,442 @@
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use chrono::Utc;
+use diesel::{prelude::*, sql_query, sql_types::Uuid as SqlUuid};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use uuid::Uuid;
+
+use super::{
+    models::{Conversation, DirectMessageRequest, NewConversation, NewDirectMessageRequest},
+    serializers::{
+        DirectMessageRequestResponse, OpenDirectConversationResponse, RespondToDirectMessageRequest,
+    },
+    services::{
+        ConversationKind, ConversationResponse, authorize_conversation_access,
+        conversation_response, mark_read, user_conversations,
+    },
+};
+use crate::{
+    AppState,
+    auth::CurrentUser,
+    common::{ApiError, ApiResult},
+    schema::{
+        conversation_hidden_states, conversation_messages, conversations, direct_message_requests,
+    },
+    social::{
+        events::services::SocialResource, friends::services::are_friends,
+        users::services::ensure_user_exists,
+    },
+};
+
+// GET /social/conversations
+pub(super) async fn list_conversations(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> ApiResult<Json<Vec<ConversationResponse>>> {
+    let mut conn = state.pool.get().await?;
+    Ok(Json(user_conversations(&mut conn, user.id()).await?))
+}
+
+// DELETE /social/conversations/{id}
+/// Hides a direct conversation from the user's list until either user sends a message or the user opens
+/// it again.
+pub(super) async fn hide_direct_conversation(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(conversation_id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let user_id = user.id();
+    let mut conn = state.pool.get().await?;
+    let conversation: Conversation = conversations::table
+        .find(conversation_id)
+        .select(Conversation::as_select())
+        .first(&mut conn)
+        .await
+        .optional()?
+        .ok_or_else(conversation_not_found)?;
+
+    if ConversationKind::of(&conversation) != Some(ConversationKind::Direct)
+        || (conversation.direct_user_low_id != Some(user_id)
+            && conversation.direct_user_high_id != Some(user_id))
+    {
+        return Err(conversation_not_found());
+    }
+
+    diesel::insert_into(conversation_hidden_states::table)
+        .values((
+            conversation_hidden_states::conversation_id.eq(conversation_id),
+            conversation_hidden_states::user_id.eq(user_id),
+        ))
+        .on_conflict((
+            conversation_hidden_states::conversation_id,
+            conversation_hidden_states::user_id,
+        ))
+        .do_nothing()
+        .execute(&mut conn)
+        .await?;
+    state
+        .social_events
+        .publish([user_id], SocialResource::Conversations);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// POST /social/conversations/direct/{user_id}
+/// Opens the direct conversation with another user. Friends get it at once; anyone else first gets a
+/// direct-message request that the other user accepts or declines.
+pub(super) async fn open_direct_conversation(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(target_id): Path<Uuid>,
+) -> ApiResult<Json<OpenDirectConversationResponse>> {
+    let user_id = user.id();
+    if target_id == user_id {
+        return Err(ApiError::bad_request(
+            "Cannot open a direct conversation with yourself",
+        ));
+    }
+    let mut conn = state.pool.get().await?;
+    ensure_user_exists(&mut conn, target_id).await?;
+
+    if let Some(conversation) = find_direct_conversation(&mut conn, user_id, target_id).await? {
+        unhide(&mut conn, conversation.id, user_id).await?;
+        state
+            .social_events
+            .publish([user_id], SocialResource::Conversations);
+        return Ok(Json(OpenDirectConversationResponse {
+            state: "available".to_string(),
+            conversation: Some(conversation_response(&conversation, user_id, None)?),
+            request_id: None,
+        }));
+    }
+
+    if are_friends(&mut conn, user_id, target_id).await? {
+        let conversation = conn
+            .transaction(async move |conn| -> ApiResult<Conversation> {
+                let conversation = ensure_direct_conversation(conn, user_id, target_id).await?;
+                resolve_pending_direct_request(conn, user_id, target_id).await?;
+                Ok(conversation)
+            })
+            .await?;
+        unhide(&mut conn, conversation.id, user_id).await?;
+        state
+            .social_events
+            .publish([user_id, target_id], SocialResource::Conversations);
+        return Ok(Json(OpenDirectConversationResponse {
+            state: "available".to_string(),
+            conversation: Some(conversation_response(&conversation, user_id, None)?),
+            request_id: None,
+        }));
+    }
+
+    let existing: Option<DirectMessageRequest> = direct_message_requests::table
+        .filter(
+            direct_message_requests::requester_id
+                .eq(user_id)
+                .and(direct_message_requests::recipient_id.eq(target_id))
+                .or(direct_message_requests::requester_id
+                    .eq(target_id)
+                    .and(direct_message_requests::recipient_id.eq(user_id))),
+        )
+        .select(DirectMessageRequest::as_select())
+        .first(&mut conn)
+        .await
+        .optional()?;
+    if let Some(request) = existing {
+        if request.requester_id == user_id && request.status == "pending" {
+            return Ok(Json(OpenDirectConversationResponse {
+                state: "pending".to_string(),
+                conversation: None,
+                request_id: Some(request.id),
+            }));
+        }
+        if request.status == "accepted" {
+            let conversation = ensure_direct_conversation(&mut conn, user_id, target_id).await?;
+            state
+                .social_events
+                .publish([user_id, target_id], SocialResource::Conversations);
+            return Ok(Json(OpenDirectConversationResponse {
+                state: "available".to_string(),
+                conversation: Some(conversation_response(&conversation, user_id, None)?),
+                request_id: Some(request.id),
+            }));
+        }
+        return Err(ApiError::conflict(DIRECT_REQUEST_EXISTS));
+    }
+
+    let request: DirectMessageRequest = diesel::insert_into(direct_message_requests::table)
+        .values(NewDirectMessageRequest {
+            requester_id: user_id,
+            recipient_id: target_id,
+        })
+        .returning(DirectMessageRequest::as_returning())
+        .get_result(&mut conn)
+        .await
+        .map_err(ApiError::when_unique_violation(DIRECT_REQUEST_EXISTS))?;
+
+    state
+        .social_events
+        .publish([target_id], SocialResource::Conversations);
+
+    Ok(Json(OpenDirectConversationResponse {
+        state: "pending".to_string(),
+        conversation: None,
+        request_id: Some(request.id),
+    }))
+}
+
+// GET /social/conversations/direct/requests
+pub(super) async fn list_direct_message_requests(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> ApiResult<Json<Vec<DirectMessageRequestResponse>>> {
+    let mut conn = state.pool.get().await?;
+    let requests: Vec<DirectMessageRequest> = direct_message_requests::table
+        .filter(direct_message_requests::recipient_id.eq(user.id()))
+        .filter(direct_message_requests::status.eq("pending"))
+        .order(direct_message_requests::created_at.desc())
+        .select(DirectMessageRequest::as_select())
+        .load(&mut conn)
+        .await?;
+
+    Ok(Json(
+        requests
+            .into_iter()
+            .map(|request| DirectMessageRequestResponse {
+                id: request.id,
+                requester_id: request.requester_id,
+                created_at: request.created_at,
+            })
+            .collect(),
+    ))
+}
+
+// POST /social/conversations/direct/requests/{id}/respond
+pub(super) async fn respond_to_direct_message_request(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(request_id): Path<Uuid>,
+    Json(request): Json<RespondToDirectMessageRequest>,
+) -> ApiResult<Json<OpenDirectConversationResponse>> {
+    let user_id = user.id();
+    let mut conn = state.pool.get().await?;
+    let (direct_request, conversation) = conn
+        .transaction(
+            async move |conn| -> ApiResult<(DirectMessageRequest, Option<Conversation>)> {
+                let status = if request.accept {
+                    "accepted"
+                } else {
+                    "declined"
+                };
+                let direct_request: DirectMessageRequest = diesel::update(
+                    direct_message_requests::table
+                        .filter(direct_message_requests::id.eq(request_id))
+                        .filter(direct_message_requests::recipient_id.eq(user_id))
+                        .filter(direct_message_requests::status.eq("pending")),
+                )
+                .set((
+                    direct_message_requests::status.eq(status),
+                    direct_message_requests::updated_at.eq(Utc::now()),
+                ))
+                .returning(DirectMessageRequest::as_returning())
+                .get_result(conn)
+                .await
+                .map_err(ApiError::when_not_found(
+                    "Direct-message request is no longer available",
+                ))?;
+
+                let conversation = if request.accept {
+                    Some(
+                        ensure_direct_conversation(conn, user_id, direct_request.requester_id)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+
+                Ok((direct_request, conversation))
+            },
+        )
+        .await?;
+
+    state.social_events.publish(
+        [direct_request.requester_id, direct_request.recipient_id],
+        SocialResource::Conversations,
+    );
+
+    let Some(conversation) = conversation else {
+        return Ok(Json(OpenDirectConversationResponse {
+            state: "declined".to_string(),
+            conversation: None,
+            request_id: Some(direct_request.id),
+        }));
+    };
+    Ok(Json(OpenDirectConversationResponse {
+        state: "available".to_string(),
+        conversation: Some(conversation_response(&conversation, user_id, None)?),
+        request_id: Some(direct_request.id),
+    }))
+}
+
+// POST /social/conversations/{id}/read
+pub(super) async fn mark_conversation_read(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(conversation_id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let user_id = user.id();
+    let mut conn = state.pool.get().await?;
+    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    let latest_sequence: Option<i64> = conversation_messages::table
+        .filter(conversation_messages::conversation_id.eq(conversation_id))
+        .select(diesel::dsl::max(conversation_messages::sequence))
+        .first(&mut conn)
+        .await?;
+    mark_read(
+        &mut conn,
+        conversation_id,
+        user_id,
+        latest_sequence.unwrap_or(0),
+    )
+    .await?;
+    // Other open sessions of the same user refresh their unread badges.
+    state
+        .social_events
+        .publish([user_id], SocialResource::Conversations);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// POST /social/conversations/{id}/unread
+/// Flags a conversation as unread for the current user without changing message read progress.
+/// Opening the conversation clears the flag.
+pub(super) async fn mark_conversation_unread(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(conversation_id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let user_id = user.id();
+    let mut conn = state.pool.get().await?;
+    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    sql_query(
+        "INSERT INTO conversation_read_states (conversation_id, user_id, marked_unread)
+         VALUES ($1, $2, TRUE)
+         ON CONFLICT (conversation_id, user_id) DO UPDATE
+         SET marked_unread = TRUE, updated_at = NOW()",
+    )
+    .bind::<SqlUuid, _>(conversation_id)
+    .bind::<SqlUuid, _>(user_id)
+    .execute(&mut conn)
+    .await?;
+    state
+        .social_events
+        .publish([user_id], SocialResource::Conversations);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn conversation_not_found() -> ApiError {
+    ApiError::not_found("Conversation not found")
+}
+
+const DIRECT_REQUEST_EXISTS: &str = "A direct-message request already exists for these users";
+
+async fn unhide(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<()> {
+    diesel::delete(
+        conversation_hidden_states::table
+            .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
+            .filter(conversation_hidden_states::user_id.eq(user_id)),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The users of a direct conversation, lower ID first, as the pair columns store them.
+fn direct_pair(first_user_id: Uuid, second_user_id: Uuid) -> (Uuid, Uuid) {
+    if first_user_id < second_user_id {
+        (first_user_id, second_user_id)
+    } else {
+        (second_user_id, first_user_id)
+    }
+}
+
+async fn ensure_direct_conversation(
+    conn: &mut AsyncPgConnection,
+    first_user_id: Uuid,
+    second_user_id: Uuid,
+) -> ApiResult<Conversation> {
+    let (low_id, high_id) = direct_pair(first_user_id, second_user_id);
+    diesel::insert_into(conversations::table)
+        .values(NewConversation {
+            id: Uuid::new_v4(),
+            kind: "direct".to_string(),
+            creator_id: first_user_id,
+            title: None,
+            access_policy: None,
+            password_hash: None,
+            direct_user_low_id: Some(low_id),
+            direct_user_high_id: Some(high_id),
+            group_code: None,
+            legacy_group_code: None,
+            avatar_key: None,
+        })
+        .on_conflict((
+            conversations::direct_user_low_id,
+            conversations::direct_user_high_id,
+        ))
+        .do_nothing()
+        .execute(conn)
+        .await?;
+
+    // Direct access is derived from immutable pair columns, never membership rows.
+    find_direct_conversation(conn, first_user_id, second_user_id)
+        .await?
+        .ok_or_else(|| ApiError::internal("direct conversation was not created"))
+}
+
+async fn resolve_pending_direct_request(
+    conn: &mut AsyncPgConnection,
+    first_user_id: Uuid,
+    second_user_id: Uuid,
+) -> QueryResult<()> {
+    diesel::update(
+        direct_message_requests::table
+            .filter(direct_message_requests::status.eq("pending"))
+            .filter(
+                direct_message_requests::requester_id
+                    .eq(first_user_id)
+                    .and(direct_message_requests::recipient_id.eq(second_user_id))
+                    .or(direct_message_requests::requester_id
+                        .eq(second_user_id)
+                        .and(direct_message_requests::recipient_id.eq(first_user_id))),
+            ),
+    )
+    .set((
+        direct_message_requests::status.eq("accepted"),
+        direct_message_requests::updated_at.eq(Utc::now()),
+    ))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn find_direct_conversation(
+    conn: &mut AsyncPgConnection,
+    first_user_id: Uuid,
+    second_user_id: Uuid,
+) -> QueryResult<Option<Conversation>> {
+    let (low_id, high_id) = direct_pair(first_user_id, second_user_id);
+    conversations::table
+        .filter(conversations::kind.eq("direct"))
+        .filter(conversations::direct_user_low_id.eq(low_id))
+        .filter(conversations::direct_user_high_id.eq(high_id))
+        .select(Conversation::as_select())
+        .first(conn)
+        .await
+        .optional()
+}

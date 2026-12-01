@@ -37,7 +37,13 @@ const LOSS_RECOVERY_PLI_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Log current process memory usage
 fn log_memory_usage(context: &str) {
-    let mut sys = System::new();
+    let mut sys = match System::new() {
+        Ok(sys) => sys,
+        Err(error) => {
+            warn!("MEMORY [{}]: process info unavailable: {}", context, error);
+            return;
+        }
+    };
     let pid = Pid::from_u32(std::process::id());
     sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
 
@@ -515,7 +521,7 @@ impl Room {
                 id: message.id,
                 participant_id: message.participant_id.clone(),
                 participant_name: message.participant_name.clone(),
-                message: crate::social::message_excerpt(&message.message),
+                message: crate::social::messages::services::excerpt(&message.message),
             })
     }
 

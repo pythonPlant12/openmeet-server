@@ -3,10 +3,10 @@ use axum::{
     routing::{get, post},
 };
 
+use super::handlers::{login, logout, me, refresh, register};
 use crate::AppState;
-use crate::auth::{login, logout, me, refresh, register};
 
-pub fn auth_routes() -> Router<AppState> {
+pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/register", post(register))
         .route("/login", post(login))
