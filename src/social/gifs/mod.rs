@@ -5,7 +5,8 @@
 //! The operator configures the endpoints in env as complete URLs: `GIPHY_SEARCH_URL`, `GIPHY_MEDIA_URL`,
 //! and the key in `GIPHY_API_KEY`. If any of them is missing, both routes answer `503 GIF search is not
 //! configured` and contact nothing. Users still can't direct either endpoint: search sends their text only
-//! as a query parameter, and images are built from a GIF ID that must be alphanumeric.
+//! as a query parameter, and images are built from a GIF ID that must be alphanumeric. Image redirects are
+//! followed only over https within the media URL's domain.
 
 mod giphy;
 mod handlers;
