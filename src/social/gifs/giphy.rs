@@ -227,20 +227,42 @@ async fn read_limited(mut response: reqwest::Response, limit: usize) -> Option<V
     Some(body)
 }
 
+/// A redirect is followed only over https and only to the media domain: the host of `GIPHY_MEDIA_URL`
+/// without its first label (`media.giphy.com` gives `giphy.com`), or the host itself and its subdomains.
+/// Giphy's CDN moves between sibling hosts such as `media0.giphy.com`. An IP address must match exactly.
+fn redirect_allowed(target: &reqwest::Url, media_url: &str) -> bool {
+    let Ok(media) = reqwest::Url::parse(media_url) else {
+        return false;
+    };
+    let (Some(media_host), Some(target_host)) = (media.host(), target.host()) else {
+        return false;
+    };
+    if target.scheme() != "https" {
+        return false;
+    }
+    let (url::Host::Domain(media_host), url::Host::Domain(target_host)) = (media_host, target_host)
+    else {
+        return media.host() == target.host();
+    };
+    // Strip one label only when at least two remain, so `giphy.com` is never widened to `com`.
+    let domain = match media_host.split_once('.') {
+        Some((_, parent)) if parent.contains('.') => parent,
+        _ => media_host,
+    };
+    target_host == domain || target_host.ends_with(&format!(".{domain}"))
+}
+
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            // Giphy's CDN may redirect between its own hosts; nothing else is followed.
+            // The CDN may redirect between hosts of the configured media domain; nothing else is followed.
             .redirect(redirect::Policy::custom(|attempt| {
-                let on_giphy = attempt.url().scheme() == "https"
-                    && attempt
-                        .url()
-                        .host_str()
-                        .is_some_and(|host| host == "giphy.com" || host.ends_with(".giphy.com"));
+                let in_media_domain = GiphyConfig::from_env()
+                    .is_some_and(|config| redirect_allowed(attempt.url(), &config.media_url));
                 if attempt.previous().len() >= MAX_REDIRECTS {
                     attempt.error("too many redirects")
-                } else if on_giphy {
+                } else if in_media_domain {
                     attempt.follow()
                 } else {
                     attempt.stop()
@@ -323,6 +345,32 @@ mod tests {
             image_url(&config, "abc123", ImageSize::Full),
             "https://media.giphy.com/media/abc123/giphy.webp"
         );
+    }
+
+    #[test]
+    fn follows_redirects_only_within_the_media_domain() {
+        let allowed = |target: &str, media_url: &str| {
+            redirect_allowed(&reqwest::Url::parse(target).unwrap(), media_url)
+        };
+        let giphy = "https://media.giphy.com/media";
+        assert!(allowed(
+            "https://media0.giphy.com/media/abc/200w.webp",
+            giphy
+        ));
+        assert!(allowed("https://giphy.com/x", giphy));
+        assert!(!allowed("http://media1.giphy.com/x", giphy));
+        assert!(!allowed("https://giphy.com.evil.example/x", giphy));
+        assert!(!allowed("https://evil.example/x", giphy));
+
+        let operator = "https://cdn.gifs.example.org/media";
+        assert!(allowed("https://img.gifs.example.org/x", operator));
+        assert!(!allowed("https://media.giphy.com/x", operator));
+        assert!(!allowed("https://example.org/x", operator));
+
+        let address = "https://10.0.0.5/media";
+        assert!(allowed("https://10.0.0.5/x", address));
+        assert!(!allowed("https://10.0.0.6/x", address));
+        assert!(!allowed("https://media.giphy.com/x", "not a url"));
     }
 
     #[test]
