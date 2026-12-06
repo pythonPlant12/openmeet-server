@@ -1615,6 +1615,41 @@ async fn handle_message(
             }
         }
 
+        SignalingMessage::MuteParticipant { target_id } => {
+            let Some(room_id) = current_room_id else {
+                return;
+            };
+            let Some(room_lock) = room_repo.get_room(room_id).await else {
+                return;
+            };
+            let room = room_lock.read().await;
+            if !room.has_active_participant(participant_id, session_user_id)
+                || !room.can_mute(participant_id, &target_id)
+            {
+                return;
+            }
+            // Mutes share the sender's chat budget, so nobody can flood another person with them.
+            if !allow_sender_chat_action(recent_chat_messages) {
+                warn!("Rate-limited mute from {}", participant_id);
+                return;
+            }
+            info!(
+                "🔇 {} muted {} in room {}",
+                participant_id, target_id, room_id
+            );
+            if let Err(e) = room.send_to(
+                &target_id,
+                SignalingMessage::MutedBy {
+                    participant_id: participant_id.to_string(),
+                    participant_name: participant_name
+                        .clone()
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                },
+            ) {
+                warn!("Failed to send mute to {}: {}", target_id, e);
+            }
+        }
+
         SignalingMessage::ChatMessage {
             message,
             reply_to_id,
