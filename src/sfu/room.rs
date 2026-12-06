@@ -157,6 +157,19 @@ impl Room {
             && self.participants.contains_key(participant_id)
     }
 
+    /// A person can mute anyone else whose microphone is on. Screen shares neither mute nor get muted.
+    pub fn can_mute(&self, by_id: &str, target_id: &str) -> bool {
+        let person = |id: &str| {
+            self.participants
+                .get(id)
+                .map(|conn| &conn.participant)
+                .filter(|participant| participant.screen_share_of.is_none())
+        };
+        by_id != target_id
+            && person(by_id).is_some()
+            && person(target_id).is_some_and(|participant| participant.audio_enabled)
+    }
+
     /// Add a participant to the room
     pub fn add_participant(&mut self, participant: ParticipantConnection) {
         let participant_id = participant.participant.id.clone();
@@ -1457,6 +1470,31 @@ mod tests {
         assert!(room.should_forward("alice", "bob"));
         assert_eq!(room.screen_shares_of("alice"), ["alice-screen"]);
         assert!(room.screen_shares_of("bob").is_empty());
+    }
+
+    #[test]
+    fn people_mute_others_whose_microphone_is_on() {
+        let mut room = Room::new("room-1".to_string());
+        for (id, screen_share_of, audio_enabled) in [
+            ("alice", None, true),
+            ("bob", None, true),
+            ("carol", None, false),
+            ("alice-screen", Some("alice".to_string()), true),
+        ] {
+            let mut participant = Participant::new(id.to_string(), id.to_string());
+            participant.screen_share_of = screen_share_of;
+            participant.audio_enabled = audio_enabled;
+            let (tx, _rx) = mpsc::unbounded_channel();
+            room.participants
+                .insert(id.to_string(), ParticipantConnection::new(participant, tx));
+        }
+
+        assert!(room.can_mute("alice", "bob"));
+        assert!(!room.can_mute("alice", "alice"));
+        assert!(!room.can_mute("alice", "carol"));
+        assert!(!room.can_mute("alice", "alice-screen"));
+        assert!(!room.can_mute("alice-screen", "bob"));
+        assert!(!room.can_mute("alice", "nobody"));
     }
 
     #[test]

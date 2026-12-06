@@ -163,6 +163,17 @@ pub enum SignalingMessage {
         reactions: Vec<ChatMessageReaction>,
     },
 
+    /// Client mutes another participant's microphone for everyone. Only that participant can unmute.
+    #[serde(rename_all = "camelCase")]
+    MuteParticipant { target_id: String },
+
+    /// Server tells a participant who muted them; their client turns its microphone off.
+    #[serde(rename_all = "camelCase")]
+    MutedBy {
+        participant_id: String,
+        participant_name: String,
+    },
+
     /// Existing messages sent to a participant when they join
     #[serde(rename_all = "camelCase")]
     ChatHistory { messages: Vec<ChatMessagePayload> },
@@ -279,6 +290,24 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&changed).unwrap(),
             r#"{"type":"chatReactionsChanged","messageId":4,"reactions":[]}"#
+        );
+    }
+
+    #[test]
+    fn test_mute_messages_use_camel_case() {
+        let mute: SignalingMessage =
+            serde_json::from_str(r#"{"type":"muteParticipant","targetId":"peer2"}"#).unwrap();
+        assert!(
+            matches!(mute, SignalingMessage::MuteParticipant { target_id } if target_id == "peer2")
+        );
+
+        let muted = SignalingMessage::MutedBy {
+            participant_id: "peer1".to_string(),
+            participant_name: "Alice".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_string(&muted).unwrap(),
+            r#"{"type":"mutedBy","participantId":"peer1","participantName":"Alice"}"#
         );
     }
 }
