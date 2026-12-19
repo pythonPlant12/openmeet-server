@@ -9,6 +9,7 @@ pub(crate) mod messages;
 pub(crate) mod notifications;
 pub(crate) mod presence;
 mod routes;
+pub(crate) mod segments;
 pub(crate) mod users;
 
 pub use events::services::SocialEventHub;
