@@ -12,9 +12,10 @@ use std::sync::Arc;
 use tracing::info;
 
 use openmeet_server::AppState;
-use openmeet_server::auth::JwtConfig;
+use openmeet_server::auth::{GoogleVerifier, JwtConfig};
 use openmeet_server::build_router;
 use openmeet_server::db::create_pool;
+use openmeet_server::email::EmailService;
 use openmeet_server::rooms::MeetingRecorder;
 use openmeet_server::sfu::repository::{InMemoryRoomRepository, RoomRepository};
 use openmeet_server::social::SocialEventHub;
@@ -90,6 +91,16 @@ async fn main() {
     let meeting_recorder = MeetingRecorder::start(pool.clone(), social_events.clone());
     info!("Meeting recorder started");
 
+    let email = EmailService::from_env().expect("Email settings must be valid");
+    info!("Email queue started");
+
+    let google = GoogleVerifier::from_env();
+    if google.is_some() {
+        info!("Google sign-in enabled");
+    } else {
+        info!("Google sign-in disabled because GOOGLE_CLIENT_ID is not set");
+    }
+
     let state = AppState {
         pool,
         jwt,
@@ -99,6 +110,8 @@ async fn main() {
         object_storage,
         social_events,
         meeting_recorder,
+        email,
+        google,
     };
 
     let app = build_router(state);

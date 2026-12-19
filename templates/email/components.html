@@ -1,0 +1,17 @@
+{#- Building blocks shared by the HTML emails. Import them inside a block:
+    {% from "components.html" import button, fallback_link %} -#}
+
+{% macro button(url, label) -%}
+<table role="presentation" cellpadding="0" cellspacing="0" border="0">
+  <tr>
+    <td class="button-cell">
+      <a class="button" href="{{ url }}" target="_blank" rel="noopener">{{ label }}</a>
+    </td>
+  </tr>
+</table>
+{%- endmacro %}
+
+{% macro fallback_link(url, expires_in) -%}
+<p class="muted">This link expires in {{ expires_in }}. If the button does not work, paste this address into your browser:</p>
+<p class="link"><a href="{{ url }}" target="_blank" rel="noopener">{{ url }}</a></p>
+{%- endmacro %}

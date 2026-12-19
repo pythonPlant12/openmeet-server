@@ -4,3 +4,8 @@
 certs/
 
 logs.txt
+
+# AI
+.claude
+.agents
+.omc

@@ -1,5 +1,5 @@
-//! What other features use from users: the status a user picks, avatar storage, upload checks, and the
-//! avatar query and response (groups store and serve group avatars the same way), avatar URLs, the
+//! What other features use from users: the status a user picks, avatar storage, upload checks, avatar
+//! replacement (auth stores the Google profile picture through it), and the avatar query and response (groups store and serve group avatars the same way), avatar URLs, the
 //! people-search query rules that group and meeting candidate searches share, and the check that a user
 //! exists before someone adds or messages them.
 
@@ -9,19 +9,18 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
+use chrono::Utc;
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::avatars::{
-    AvatarSize, AvatarUpload, avatar_etag, check_avatar_bytes, check_avatar_type, load_avatar,
-};
+use super::avatars::{AvatarSize, avatar_etag, check_avatar_bytes, check_avatar_type, load_avatar};
 pub(crate) use super::avatars::{
-    MAX_AVATAR_UPLOAD_BYTES, delete_avatar, store_avatar, user_avatar_url,
+    AvatarUpload, MAX_AVATAR_UPLOAD_BYTES, delete_avatar, store_avatar, user_avatar_url,
 };
 use crate::{
-    auth::models::DELETED_USER_ID,
+    auth::models::{DELETED_USER_ID, User},
     common::{ApiError, ApiResult, http::has_matching_if_none_match},
     schema::users,
     storage::ObjectStorage,
@@ -134,6 +133,66 @@ pub(crate) async fn parse_avatar_upload(mut multipart: Multipart) -> ApiResult<A
     }
 
     avatar.ok_or_else(|| ApiError::bad_request("Avatar file is required"))
+}
+
+/// Checks an avatar that did not come through the upload form, such as a Google profile picture, with
+/// the same type, size, and signature rules as an upload.
+pub(crate) fn check_avatar(content_type: Option<&str>, bytes: Vec<u8>) -> ApiResult<AvatarUpload> {
+    let (content_type, extension) = check_avatar_type(content_type)?;
+    check_avatar_bytes(&content_type, &bytes)?;
+    Ok(AvatarUpload {
+        content_type,
+        extension,
+        bytes,
+    })
+}
+
+/// Stores `avatar` as the user's avatar, points `users.avatar_key` at it, and removes the avatar it
+/// replaces. A failed database update removes the new files, so no orphaned avatar remains. The caller
+/// has authorized the change.
+pub(crate) async fn replace_avatar(
+    conn: &mut AsyncPgConnection,
+    storage: &dyn ObjectStorage,
+    user_id: Uuid,
+    avatar: AvatarUpload,
+) -> ApiResult<User> {
+    let previous_avatar_key = users::table
+        .filter(users::id.eq(user_id))
+        .select(users::avatar_key)
+        .first::<Option<String>>(conn)
+        .await
+        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
+    let key = format!("avatars/{user_id}/{}.{}", Uuid::new_v4(), avatar.extension);
+    store_avatar(storage, &key, &avatar.content_type, avatar.bytes).await?;
+
+    let update_result: QueryResult<User> =
+        diesel::update(users::table.filter(users::id.eq(user_id)))
+            .set((
+                users::avatar_key.eq(Some(&key)),
+                users::updated_at.eq(Utc::now().naive_utc()),
+            ))
+            .returning(User::as_returning())
+            .get_result(conn)
+            .await;
+    let user = match update_result {
+        Ok(user) => user,
+        Err(error) => {
+            if let Err(delete_error) = delete_avatar(storage, &key).await {
+                tracing::error!(%delete_error, avatar_key = %key, "Failed to remove orphaned avatar");
+            }
+            return Err(ApiError::when_not_found(USER_NOT_FOUND)(error));
+        }
+    };
+
+    if let Some(previous_key) = previous_avatar_key
+        .as_deref()
+        .filter(|previous| *previous != key.as_str())
+        && let Err(error) = delete_avatar(storage, previous_key).await
+    {
+        tracing::warn!(%error, avatar_key = %previous_key, "Failed to remove replaced avatar");
+    }
+
+    Ok(user)
 }
 
 /// Fails with 404 "User not found" unless the user exists. The deleted-account placeholder does not count.

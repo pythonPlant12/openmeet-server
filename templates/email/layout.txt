@@ -1,0 +1,6 @@
+{#- The frame every plain-text email extends. A child template fills `subject` and `content`. -#}
+{% block content %}{% endblock %}
+
+--
+{{ app_name }}
+{{ app_url }}

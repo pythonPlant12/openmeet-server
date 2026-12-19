@@ -121,6 +121,25 @@ diesel::table! {
 }
 
 diesel::table! {
+    chat_segments (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        #[max_length = 32]
+        title -> Varchar,
+        position -> Int4,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    chat_segment_conversations (segment_id, conversation_id) {
+        segment_id -> Uuid,
+        conversation_id -> Uuid,
+        added_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     conversation_hidden_states (conversation_id, user_id) {
         conversation_id -> Uuid,
         user_id -> Uuid,
@@ -233,7 +252,7 @@ diesel::table! {
         #[max_length = 255]
         avatar_key -> Nullable<Varchar>,
         #[max_length = 255]
-        password_hash -> Varchar,
+        password_hash -> Nullable<Varchar>,
         #[max_length = 50]
         role -> Varchar,
         #[max_length = 20]
@@ -242,6 +261,7 @@ diesel::table! {
         status_message -> Varchar,
         created_at -> Timestamp,
         updated_at -> Timestamp,
+        email_verified_at -> Nullable<Timestamp>,
     }
 }
 
@@ -276,6 +296,31 @@ diesel::table! {
 }
 
 diesel::table! {
+    email_tokens (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        #[max_length = 32]
+        purpose -> Varchar,
+        #[max_length = 64]
+        token_hash -> Varchar,
+        expires_at -> Timestamp,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
+    user_identities (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        #[max_length = 32]
+        provider -> Varchar,
+        #[max_length = 255]
+        provider_subject -> Varchar,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
     refresh_tokens (id) {
         id -> Uuid,
         user_id -> Uuid,
@@ -303,10 +348,15 @@ diesel::table! {
 
 // Foreign key relationship: refresh_tokens.user_id -> users.id
 diesel::joinable!(refresh_tokens -> users (user_id));
+diesel::joinable!(email_tokens -> users (user_id));
+diesel::joinable!(user_identities -> users (user_id));
 diesel::joinable!(conversation_members -> conversations (conversation_id));
 diesel::joinable!(conversation_messages -> conversations (conversation_id));
 diesel::joinable!(conversation_messages -> users (sender_id));
 diesel::joinable!(conversation_message_attachments -> conversation_messages (message_sequence));
+diesel::joinable!(chat_segment_conversations -> chat_segments (segment_id));
+diesel::joinable!(chat_segment_conversations -> conversations (conversation_id));
+diesel::joinable!(chat_segments -> users (user_id));
 diesel::joinable!(conversation_hidden_states -> conversations (conversation_id));
 diesel::joinable!(conversation_hidden_states -> users (user_id));
 diesel::joinable!(conversation_read_states -> conversations (conversation_id));
@@ -329,6 +379,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     call_read_states,
     call_session_members,
     call_sessions,
+    chat_segment_conversations,
+    chat_segments,
     conversation_members,
     conversation_message_attachments,
     conversation_messages,
@@ -336,6 +388,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     conversation_read_states,
     conversations,
     direct_message_requests,
+    email_tokens,
     friendships,
     group_invitations,
     meeting_participants,
@@ -349,6 +402,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     revoked_sfu_rooms,
     role_permissions,
     roles,
+    user_identities,
     user_presence,
     users,
 );
