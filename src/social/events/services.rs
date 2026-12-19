@@ -26,6 +26,7 @@ pub enum SocialResource {
     Conversations,
     Friends,
     Notifications,
+    Segments,
 }
 
 /// Something the user should hear about even when OpenMeet is not in front of them. Clients show

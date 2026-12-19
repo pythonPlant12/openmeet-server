@@ -2,7 +2,7 @@ use axum::Router;
 
 use super::{
     badges, conversations, events, friends, gifs, groups, link_previews, messages, notifications,
-    presence, users,
+    presence, segments, users,
 };
 use crate::AppState;
 
@@ -14,6 +14,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .nest("/events", events::routes())
         .nest("/notifications", notifications::routes())
         .nest("/badges", badges::routes())
+        .nest("/segments", segments::routes())
         .nest("/link-previews", link_previews::routes())
         .nest("/gifs", gifs::routes())
         .nest(

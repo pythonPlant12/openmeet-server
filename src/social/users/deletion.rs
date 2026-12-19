@@ -28,7 +28,7 @@ use crate::{
     schema::users,
     social::{
         conversations, events::services::SocialResource, friends, groups::invitations, messages,
-        notifications, presence,
+        notifications, presence, segments,
     },
 };
 
@@ -106,6 +106,7 @@ async fn delete_account_rows(
         .collect();
     presence::services::delete_user_data(conn, user_id).await?;
     notifications::services::delete_user_data(conn, user_id).await?;
+    segments::services::delete_user_data(conn, user_id).await?;
     invitations::services::delete_user_data(conn, user_id).await?;
     meetings::services::delete_user_data(conn, user_id).await?;
     history::services::delete_user_data(conn, user_id).await?;
