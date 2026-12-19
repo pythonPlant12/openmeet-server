@@ -17,7 +17,7 @@ use super::{
     },
     services::{
         AvatarQuery, USER_NOT_FOUND, UserStatus, avatar_response, delete_avatar,
-        parse_avatar_upload, store_avatar, user_avatar_url, user_search_pattern,
+        parse_avatar_upload, replace_avatar, user_avatar_url, user_search_pattern,
         validated_user_search_query,
     },
 };
@@ -242,51 +242,9 @@ pub(super) async fn upload_avatar(
     user: CurrentUser,
     multipart: Multipart,
 ) -> ApiResult<Json<UserProfile>> {
-    let user_id = user.id();
     let avatar = parse_avatar_upload(multipart).await?;
     let mut conn = state.pool.get().await?;
-    let previous_avatar_key = users::table
-        .filter(users::id.eq(user_id))
-        .select(users::avatar_key)
-        .first::<Option<String>>(&mut conn)
-        .await
-        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
-    let key = format!("avatars/{user_id}/{}.{}", Uuid::new_v4(), avatar.extension);
-    store_avatar(
-        state.object_storage.as_ref(),
-        &key,
-        &avatar.content_type,
-        avatar.bytes,
-    )
-    .await?;
-
-    let update_result: QueryResult<User> =
-        diesel::update(users::table.filter(users::id.eq(user_id)))
-            .set((
-                users::avatar_key.eq(Some(&key)),
-                users::updated_at.eq(Utc::now().naive_utc()),
-            ))
-            .returning(User::as_returning())
-            .get_result(&mut conn)
-            .await;
-    let user = match update_result {
-        Ok(user) => user,
-        Err(error) => {
-            if let Err(delete_error) = delete_avatar(state.object_storage.as_ref(), &key).await {
-                tracing::error!(%delete_error, avatar_key = %key, "Failed to remove orphaned avatar");
-            }
-            return Err(ApiError::when_not_found(USER_NOT_FOUND)(error));
-        }
-    };
-
-    if let Some(previous_key) = previous_avatar_key
-        .as_deref()
-        .filter(|previous| *previous != key.as_str())
-    {
-        if let Err(error) = delete_avatar(state.object_storage.as_ref(), previous_key).await {
-            tracing::warn!(%error, avatar_key = %previous_key, "Failed to remove replaced avatar");
-        }
-    }
+    let user = replace_avatar(&mut conn, state.object_storage.as_ref(), user.id(), avatar).await?;
 
     Ok(Json(profile_response(
         user,
@@ -495,11 +453,12 @@ mod tests {
             name: "Ada Lovelace".to_string(),
             nickname: "ada".to_string(),
             avatar_key: None,
-            password_hash: "hash".to_string(),
+            password_hash: Some("hash".to_string()),
             role: "user".to_string(),
             status: "away".to_string(),
             status_message: "Working".to_string(),
             created_at: now,
+            email_verified_at: None,
         }
     }
 }

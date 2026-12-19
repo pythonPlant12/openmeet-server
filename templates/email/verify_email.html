@@ -1,0 +1,11 @@
+{% extends "layout.html" %}
+{% block preheader %}Confirm your email address to finish setting up your {{ app_name }} account.{% endblock %}
+{% block content %}
+{%- from "components.html" import button, fallback_link %}
+<h1>Confirm your email address</h1>
+<p>Hi {{ name }},</p>
+<p>Thanks for joining {{ app_name }}. Confirm that <strong>{{ email }}</strong> is your email address, so you can recover your account if you forget your password.</p>
+{{ button(link, "Confirm email address") }}
+{{ fallback_link(link, expires_in) }}
+{% endblock %}
+{% block footer %}You received this email because someone created a {{ app_name }} account with this address. If it was not you, you can ignore it.{% endblock %}

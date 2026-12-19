@@ -2,6 +2,7 @@ pub mod admin;
 pub mod auth;
 pub mod common;
 pub mod db;
+pub mod email;
 pub mod rooms;
 pub mod schema;
 pub mod sfu;
@@ -14,9 +15,10 @@ use std::sync::Arc;
 use axum::{Router, routing::get};
 use metrics_exporter_prometheus::PrometheusHandle;
 
-use auth::JwtConfig;
+use auth::{GoogleVerifier, JwtConfig};
 use common::http::{cors_layer, with_request_tracing};
 use db::DbPool;
+use email::EmailService;
 use rooms::MeetingRecorder;
 use sfu::repository::RoomRepository;
 use signaling::handler::websocket_handler;
@@ -33,6 +35,9 @@ pub struct AppState {
     pub object_storage: Arc<dyn ObjectStorage>,
     pub social_events: SocialEventHub,
     pub meeting_recorder: MeetingRecorder,
+    pub email: EmailService,
+    /// `None` when `GOOGLE_CLIENT_ID` is not set; Google sign-in then answers 503.
+    pub google: Option<GoogleVerifier>,
 }
 
 impl axum::extract::FromRef<AppState> for Arc<dyn RoomRepository> {

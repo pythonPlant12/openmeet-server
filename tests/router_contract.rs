@@ -23,6 +23,7 @@ use openmeet_server::{
     auth::JwtConfig,
     build_router,
     db::create_pool,
+    email::{EmailRenderer, EmailService, LogTransport},
     rooms::MeetingRecorder,
     sfu::repository::InMemoryRoomRepository,
     social::SocialEventHub,
@@ -70,6 +71,12 @@ fn test_router() -> Router {
         object_storage: Arc::new(FakeObjectStorage),
         social_events,
         meeting_recorder,
+        email: EmailService::start(
+            EmailRenderer::new("OpenMeet", ALLOWED_ORIGIN).unwrap(),
+            Arc::new(LogTransport),
+        ),
+        // Google sign-in is off, as when GOOGLE_CLIENT_ID is not set.
+        google: None,
     })
 }
 
@@ -171,6 +178,7 @@ fn signed_in_routes() -> Vec<Route> {
     let room = "contract-room";
     vec![
         get("/auth/me"),
+        post("/auth/email/verification", "{}"),
         // Friends, users, and the own profile.
         get("/social/friends"),
         post("/social/friends", "{}"),
@@ -593,6 +601,12 @@ async fn auth_routes_are_public() {
         ),
         post("/auth/refresh", r#"{"refresh_token":"contract"}"#),
         post("/auth/logout", r#"{"refresh_token":"contract"}"#),
+        post("/auth/email/verify", r#"{"token":"contract"}"#),
+        post("/auth/password/forgot", r#"{"email":"ada@example.com"}"#),
+        post(
+            "/auth/password/reset",
+            r#"{"token":"contract","password":"secret-password"}"#,
+        ),
     ] {
         let response = send(&router, request(&route, None)).await;
         let what = describe(&route);
@@ -604,6 +618,48 @@ async fn auth_routes_are_public() {
         assert_request_id(&response, &what);
         assert_eq!(body_text(response).await, INTERNAL_SERVER_ERROR, "{what}");
     }
+}
+
+#[tokio::test]
+async fn password_reset_checks_the_password_before_the_database() {
+    let router = test_router();
+
+    for password in ["short", &"x".repeat(129)] {
+        let body = format!(r#"{{"token":"contract","password":"{password}"}}"#);
+        let response = send(
+            &router,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/password/reset")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body_text(response).await,
+            "Password must be 6 to 128 characters"
+        );
+    }
+}
+
+#[tokio::test]
+async fn google_sign_in_is_unavailable_without_a_client_id() {
+    let router = test_router();
+
+    let response = send(
+        &router,
+        request(&post("/auth/google", r#"{"credential":"contract"}"#), None),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_text(response).await,
+        "Google sign-in is not configured"
+    );
 }
 
 #[tokio::test]

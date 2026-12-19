@@ -23,9 +23,10 @@ RUN mkdir src && echo "fn main() {}" > src/main.rs
 # Build dependencies (without migrations yet)
 RUN cargo build --release && rm -rf src
 
-# Copy source and migrations (needed for embed_migrations! macro)
+# Copy source, migrations (needed for embed_migrations! macro), and email templates (compiled in with include_str!)
 COPY src ./src
 COPY migrations ./migrations
+COPY templates ./templates
 COPY diesel.toml ./
 
 # Build the real app binary
