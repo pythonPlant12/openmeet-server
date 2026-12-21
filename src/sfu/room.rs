@@ -675,14 +675,15 @@ impl Room {
             .collect()
     }
 
-    /// Register a track from a participant and forward it to all other participants
-    pub async fn handle_incoming_track(
+    /// Register a track from a participant. Returns the work that forwards it to the other participants, which
+    /// the caller runs after releasing the room lock; a later simulcast layer of a known track returns nothing.
+    pub fn handle_incoming_track(
         &mut self,
         participant_id: &str,
         track: Arc<TrackRemote>,
         _receiver: Arc<RTCRtpReceiver>,
         sender_peer_connection: Arc<RTCPeerConnection>,
-    ) {
+    ) -> Option<TrackForwarding> {
         let track_kind = track.kind();
         let track_id = track.stream_id();
         let sender_ssrc = track.ssrc();
@@ -715,7 +716,7 @@ impl Room {
                 participant_id.to_string(),
             );
             existing.layers.push(layer);
-            return;
+            return None;
         }
 
         // Create broadcast channel for this track - ONE reader per layer broadcasts to ALL receivers
@@ -736,15 +737,16 @@ impl Room {
             .or_insert_with(Vec::new)
             .push(track_info);
 
-        // Forward track to all other participants (passing the broadcaster)
-        self.forward_track_to_others(
-            participant_id,
-            track,
+        // ALWAYS spawn the reader task - even if there are no receivers yet
+        // Late joiners will subscribe to the broadcast channel
+        Self::spawn_layer_reader(
+            Arc::clone(&track),
             first_layer,
-            sender_peer_connection,
-            packet_tx,
-        )
-        .await;
+            packet_tx.clone(),
+            participant_id.to_string(),
+        );
+
+        Some(self.plan_forwarding(participant_id, track, sender_peer_connection, packet_tx))
     }
 
     /// Reads one layer of a published track and broadcasts its packets to every receiver's writer. The
@@ -820,45 +822,27 @@ impl Room {
         });
     }
 
-    /// Forward a track from one participant to all others in the room
-    /// Uses broadcast channel pattern: ONE reader task broadcasts to ALL writer tasks
-    async fn forward_track_to_others(
+    /// Collects what forwarding a new track needs while the room lock is held: the receivers, their peer
+    /// connections, and the shared negotiation state. The WebRTC calls run later in `TrackForwarding::run`.
+    fn plan_forwarding(
         &self,
         sender_id: &str,
         track: Arc<TrackRemote>,
-        layer: Layer,
         sender_peer_connection: Arc<RTCPeerConnection>,
         packet_tx: broadcast::Sender<LayerPacket>,
-    ) {
-        let track_kind = track.kind();
+    ) -> TrackForwarding {
         let stream_id = track.stream_id();
-        let sender_ssrc = track.ssrc();
-        let original_track_id = track.id().to_string();
-
-        // Get sender info for StreamOwner message
         let sender_name = self
             .participants
             .get(sender_id)
             .map(|p| p.participant.name.clone())
             .unwrap_or_else(|| "Unknown".to_string());
 
-        // Collect receivers info before spawning tasks
-        // Includes shutdown_rx so writer tasks can detect when receiver disconnects
-        let mut receivers: Vec<(
-            String,
-            Arc<TrackLocalStaticRTP>,
-            Arc<RTCRtpSender>,
-            u32,
-            tokio::sync::watch::Receiver<()>,
-        )> = Vec::new();
-
+        let mut receivers = Vec::new();
         for (participant_id, participant_conn) in &self.participants {
             if !self.should_forward(sender_id, participant_id) {
                 continue;
             }
-
-            // Get shutdown receiver for this participant - used to stop writer tasks when they disconnect
-            let shutdown_rx = participant_conn.get_shutdown_receiver();
 
             // Send StreamOwner message BEFORE adding track so client knows the mapping
             let _ = participant_conn.send(SignalingMessage::StreamOwner {
@@ -868,183 +852,26 @@ impl Room {
             });
 
             if let Some(peer_conn) = participant_conn.get_peer_connection() {
-                if !Self::reserve_forwarded_track(
-                    &self.forwarded_tracks,
-                    participant_id,
-                    &original_track_id,
-                )
-                .await
-                {
-                    info!(
-                        "Skipping duplicate forwarding subscription for {} track {} {} → {}",
-                        track_kind, original_track_id, sender_id, participant_id
-                    );
-                    continue;
-                }
-
-                let peer_conn_lock = peer_conn.lock().await;
-                let pc = peer_conn_lock.get_peer_connection();
-
-                match Self::create_forwarding_track(&track, sender_id).await {
-                    Ok(local_track) => {
-                        match pc.add_track(Arc::clone(&local_track) as Arc<dyn TrackLocal + Send + Sync>).await {
-                            Ok(rtp_sender) => {
-                                // Get the local SSRC for this sender
-                                let local_ssrc = match rtp_sender.get_parameters().await.encodings.first() {
-                                    Some(encoding) => encoding.ssrc,
-                                    None => {
-                                        error!("No SSRC found for RTP sender to {}", participant_id);
-                                        continue;
-                                    }
-                                };
-
-                                info!(
-                                    "Created forwarding subscription: {} track={} ssrc={} local_ssrc={} {} → {}",
-                                    track_kind,
-                                    original_track_id,
-                                    sender_ssrc,
-                                    local_ssrc,
-                                    sender_id,
-                                    participant_id
-                                );
-
-                                Self::record_forwarded_sender(
-                                    &self.forwarded_senders,
-                                    participant_id,
-                                    sender_id,
-                                    Arc::clone(&rtp_sender),
-                                )
-                                .await;
-                                receivers.push((participant_id.clone(), local_track, rtp_sender, local_ssrc, shutdown_rx.clone()));
-
-                                // Send PLI for video tracks to ensure immediate keyframe delivery
-                                if track_kind == webrtc::rtp_transceiver::rtp_codec::RTPCodecType::Video {
-                                    let pli = PictureLossIndication {
-                                        sender_ssrc: 0,
-                                        media_ssrc: sender_ssrc,
-                                    };
-                                    if let Err(e) = sender_peer_connection.write_rtcp(&[Box::new(pli)]).await {
-                                        error!("Failed to send PLI to {} for {}: {}", sender_id, participant_id, e);
-                                    } else {
-                                        info!("Sent PLI to {} for receiver {}", sender_id, participant_id);
-                                    }
-                                }
-
-                                // Renegotiate
-                                let peer_conn_for_renego = Arc::clone(&peer_conn);
-                                let participant_conn_sender = participant_conn.sender.clone();
-                                let participant_id_for_renego = participant_id.clone();
-                                let track_id = track.id().to_string();
-                                let pending_negotiated_tracks = Arc::clone(&self.pending_negotiated_tracks);
-                                let negotiated_tracks = Arc::clone(&self.negotiated_tracks);
-
-                                tokio::spawn(async move {
-                                    let mut offer_result = None;
-                                    for attempt in 1..=5 {
-                                        if Self::track_is_negotiated_or_pending(
-                                            &negotiated_tracks,
-                                            &pending_negotiated_tracks,
-                                            &participant_id_for_renego,
-                                            &track_id,
-                                        )
-                                        .await
-                                        {
-                                            info!(
-                                                "Skipping stale renegotiation retry for {} track {} to {}; already pending or negotiated",
-                                                track_kind, track_id, participant_id_for_renego
-                                            );
-                                            return;
-                                        }
-
-                                        let peer_conn_lock = peer_conn_for_renego.lock().await;
-                                        let result = peer_conn_lock.create_offer_if_stable().await;
-                                        drop(peer_conn_lock);
-
-                                        match result {
-                                            Ok(Some(offer)) => {
-                                                offer_result = Some(Ok(offer));
-                                                break;
-                                            }
-                                            Ok(None) => {
-                                                info!("Collision for {} track to {} - retry attempt {}", track_kind, participant_id_for_renego, attempt);
-                                                tokio::time::sleep(std::time::Duration::from_millis(250 * attempt)).await;
-                                            }
-                                            Err(e) => {
-                                                offer_result = Some(Err(e));
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                    match offer_result {
-                                        Some(Ok(offer)) => {
-                                            if let Err(e) = participant_conn_sender.send(SignalingMessage::Offer {
-                                                target_id: participant_id_for_renego.clone(),
-                                                sdp: offer.sdp,
-                                            }) {
-                                                warn!("Failed to queue renegotiation offer to {}: {}", participant_id_for_renego, e);
-                                                return;
-                                            }
-                                            let mut pending = pending_negotiated_tracks.write().await;
-                                            pending
-                                                .entry(participant_id_for_renego.clone())
-                                                .or_insert_with(HashSet::new)
-                                                .insert(track_id.clone());
-                                            info!("Sent renegotiation offer for {} track {} to {}", track_kind, track_id, participant_id_for_renego);
-                                        }
-                                        None => {
-                                            warn!("Failed to send renegotiation offer for {} track {} to {} after collision retries", track_kind, track_id, participant_id_for_renego);
-                                        }
-                                        Some(Err(e)) => {
-                                            error!("Renegotiation failed for {}: {}", participant_id_for_renego, e);
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                Self::release_forwarded_track(
-                                    &self.forwarded_tracks,
-                                    participant_id,
-                                    &original_track_id,
-                                )
-                                .await;
-                                error!("Failed to add track to {}: {}", participant_id, e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        Self::release_forwarded_track(
-                            &self.forwarded_tracks,
-                            participant_id,
-                            &original_track_id,
-                        )
-                        .await;
-                        error!("Failed to create forwarding track: {}", e);
-                    }
-                }
+                receivers.push(ForwardingReceiver {
+                    participant_id: participant_id.clone(),
+                    peer_conn,
+                    signaling: participant_conn.sender.clone(),
+                    // Stops writer tasks when the receiver disconnects
+                    shutdown_rx: participant_conn.get_shutdown_receiver(),
+                });
             }
         }
 
-        // ALWAYS spawn the reader task - even if there are no receivers yet
-        // Late joiners will subscribe to the broadcast channel
-        let clock_rate = track.codec().capability.clock_rate;
-        Self::spawn_layer_reader(track, layer, packet_tx.clone(), sender_id.to_string());
-
-        // Spawn writer tasks for each current receiver (late joiners use subscribe_new_participant_to_track)
-        for (to_id, local_track, rtp_sender, local_ssrc, shutdown_rx) in receivers {
-            Self::subscribe_new_participant_to_track(
-                local_track,
-                rtp_sender,
-                &packet_tx,
-                Arc::clone(&sender_peer_connection),
-                sender_ssrc,
-                local_ssrc,
-                clock_rate,
-                sender_id.to_string(),
-                to_id,
-                track_kind,
-                shutdown_rx,
-            );
+        TrackForwarding {
+            sender_id: sender_id.to_string(),
+            track,
+            sender_peer_connection,
+            packet_tx,
+            receivers,
+            forwarded_tracks: Arc::clone(&self.forwarded_tracks),
+            forwarded_senders: Arc::clone(&self.forwarded_senders),
+            pending_negotiated_tracks: Arc::clone(&self.pending_negotiated_tracks),
+            negotiated_tracks: Arc::clone(&self.negotiated_tracks),
         }
     }
 
@@ -1393,6 +1220,281 @@ impl Room {
             info!(
                 "Room {}: Removed {} tracks for participant {} (broadcast channels closed)",
                 self.id, track_count, participant_id
+            );
+        }
+    }
+}
+
+/// A receiver of a newly published track, captured under the room lock.
+pub struct ForwardingReceiver {
+    participant_id: String,
+    peer_conn: Arc<Mutex<SfuPeerConnection>>,
+    signaling: mpsc::UnboundedSender<SignalingMessage>,
+    shutdown_rx: tokio::sync::watch::Receiver<()>,
+}
+
+impl ForwardingReceiver {
+    fn has_left(&self) -> bool {
+        self.shutdown_rx.has_changed().is_err()
+    }
+}
+
+/// Forwarding of a newly published track to the receivers in the room when it arrived. `Room::handle_incoming_track`
+/// returns it so the caller can release the room lock before these WebRTC calls run.
+pub struct TrackForwarding {
+    sender_id: String,
+    track: Arc<TrackRemote>,
+    sender_peer_connection: Arc<RTCPeerConnection>,
+    packet_tx: broadcast::Sender<LayerPacket>,
+    receivers: Vec<ForwardingReceiver>,
+    forwarded_tracks: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    forwarded_senders: ForwardedSenders,
+    pending_negotiated_tracks: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    negotiated_tracks: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+}
+
+impl TrackForwarding {
+    /// Adds the track to each receiver's peer connection, renegotiates, and starts one writer per receiver.
+    /// A receiver that left meanwhile has a closed peer connection and a fired shutdown signal, so its add or
+    /// writer fails and stops.
+    pub async fn run(self) {
+        let track_kind = self.track.kind();
+        let sender_ssrc = self.track.ssrc();
+        let original_track_id = self.track.id().to_string();
+        let mut subscriptions: Vec<(
+            String,
+            Arc<TrackLocalStaticRTP>,
+            Arc<RTCRtpSender>,
+            u32,
+            tokio::sync::watch::Receiver<()>,
+        )> = Vec::new();
+
+        for receiver in &self.receivers {
+            let participant_id = &receiver.participant_id;
+            let peer_conn = &receiver.peer_conn;
+            // The room drops a departed receiver's shutdown sender; its bookkeeping is already cleared.
+            if receiver.has_left() {
+                continue;
+            }
+            if !Room::reserve_forwarded_track(
+                &self.forwarded_tracks,
+                participant_id,
+                &original_track_id,
+            )
+            .await
+            {
+                info!(
+                    "Skipping duplicate forwarding subscription for {} track {} {} → {}",
+                    track_kind, original_track_id, self.sender_id, participant_id
+                );
+                continue;
+            }
+
+            let peer_conn_lock = peer_conn.lock().await;
+            let pc = peer_conn_lock.get_peer_connection();
+
+            match Room::create_forwarding_track(&self.track, &self.sender_id).await {
+                Ok(local_track) => {
+                    match pc
+                        .add_track(Arc::clone(&local_track) as Arc<dyn TrackLocal + Send + Sync>)
+                        .await
+                    {
+                        Ok(rtp_sender) => {
+                            // Get the local SSRC for this sender
+                            let local_ssrc =
+                                match rtp_sender.get_parameters().await.encodings.first() {
+                                    Some(encoding) => encoding.ssrc,
+                                    None => {
+                                        error!(
+                                            "No SSRC found for RTP sender to {}",
+                                            participant_id
+                                        );
+                                        continue;
+                                    }
+                                };
+
+                            info!(
+                                "Created forwarding subscription: {} track={} ssrc={} local_ssrc={} {} → {}",
+                                track_kind,
+                                original_track_id,
+                                sender_ssrc,
+                                local_ssrc,
+                                self.sender_id,
+                                participant_id
+                            );
+
+                            if receiver.has_left() {
+                                continue;
+                            }
+                            Room::record_forwarded_sender(
+                                &self.forwarded_senders,
+                                participant_id,
+                                &self.sender_id,
+                                Arc::clone(&rtp_sender),
+                            )
+                            .await;
+                            subscriptions.push((
+                                participant_id.clone(),
+                                local_track,
+                                rtp_sender,
+                                local_ssrc,
+                                receiver.shutdown_rx.clone(),
+                            ));
+
+                            // Send PLI for video tracks to ensure immediate keyframe delivery
+                            if track_kind == webrtc::rtp_transceiver::rtp_codec::RTPCodecType::Video
+                            {
+                                let pli = PictureLossIndication {
+                                    sender_ssrc: 0,
+                                    media_ssrc: sender_ssrc,
+                                };
+                                if let Err(e) = self
+                                    .sender_peer_connection
+                                    .write_rtcp(&[Box::new(pli)])
+                                    .await
+                                {
+                                    error!(
+                                        "Failed to send PLI to {} for {}: {}",
+                                        self.sender_id, participant_id, e
+                                    );
+                                } else {
+                                    info!(
+                                        "Sent PLI to {} for receiver {}",
+                                        self.sender_id, participant_id
+                                    );
+                                }
+                            }
+
+                            // Renegotiate
+                            let peer_conn_for_renego = Arc::clone(&peer_conn);
+                            let participant_conn_sender = receiver.signaling.clone();
+                            let participant_id_for_renego = participant_id.clone();
+                            let track_id = original_track_id.clone();
+                            let pending_negotiated_tracks =
+                                Arc::clone(&self.pending_negotiated_tracks);
+                            let negotiated_tracks = Arc::clone(&self.negotiated_tracks);
+
+                            tokio::spawn(async move {
+                                let mut offer_result = None;
+                                for attempt in 1..=5 {
+                                    if Room::track_is_negotiated_or_pending(
+                                        &negotiated_tracks,
+                                        &pending_negotiated_tracks,
+                                        &participant_id_for_renego,
+                                        &track_id,
+                                    )
+                                    .await
+                                    {
+                                        info!(
+                                            "Skipping stale renegotiation retry for {} track {} to {}; already pending or negotiated",
+                                            track_kind, track_id, participant_id_for_renego
+                                        );
+                                        return;
+                                    }
+
+                                    let peer_conn_lock = peer_conn_for_renego.lock().await;
+                                    let result = peer_conn_lock.create_offer_if_stable().await;
+                                    drop(peer_conn_lock);
+
+                                    match result {
+                                        Ok(Some(offer)) => {
+                                            offer_result = Some(Ok(offer));
+                                            break;
+                                        }
+                                        Ok(None) => {
+                                            info!(
+                                                "Collision for {} track to {} - retry attempt {}",
+                                                track_kind, participant_id_for_renego, attempt
+                                            );
+                                            tokio::time::sleep(std::time::Duration::from_millis(
+                                                250 * attempt,
+                                            ))
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            offer_result = Some(Err(e));
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                match offer_result {
+                                    Some(Ok(offer)) => {
+                                        if let Err(e) =
+                                            participant_conn_sender.send(SignalingMessage::Offer {
+                                                target_id: participant_id_for_renego.clone(),
+                                                sdp: offer.sdp,
+                                            })
+                                        {
+                                            warn!(
+                                                "Failed to queue renegotiation offer to {}: {}",
+                                                participant_id_for_renego, e
+                                            );
+                                            return;
+                                        }
+                                        let mut pending = pending_negotiated_tracks.write().await;
+                                        pending
+                                            .entry(participant_id_for_renego.clone())
+                                            .or_insert_with(HashSet::new)
+                                            .insert(track_id.clone());
+                                        info!(
+                                            "Sent renegotiation offer for {} track {} to {}",
+                                            track_kind, track_id, participant_id_for_renego
+                                        );
+                                    }
+                                    None => {
+                                        warn!(
+                                            "Failed to send renegotiation offer for {} track {} to {} after collision retries",
+                                            track_kind, track_id, participant_id_for_renego
+                                        );
+                                    }
+                                    Some(Err(e)) => {
+                                        error!(
+                                            "Renegotiation failed for {}: {}",
+                                            participant_id_for_renego, e
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            Room::release_forwarded_track(
+                                &self.forwarded_tracks,
+                                participant_id,
+                                &original_track_id,
+                            )
+                            .await;
+                            error!("Failed to add track to {}: {}", participant_id, e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    Room::release_forwarded_track(
+                        &self.forwarded_tracks,
+                        participant_id,
+                        &original_track_id,
+                    )
+                    .await;
+                    error!("Failed to create forwarding track: {}", e);
+                }
+            }
+        }
+
+        // Spawn writer tasks for each current receiver (late joiners use subscribe_new_participant_to_track)
+        let clock_rate = self.track.codec().capability.clock_rate;
+        for (to_id, local_track, rtp_sender, local_ssrc, shutdown_rx) in subscriptions {
+            Room::subscribe_new_participant_to_track(
+                local_track,
+                rtp_sender,
+                &self.packet_tx,
+                Arc::clone(&self.sender_peer_connection),
+                sender_ssrc,
+                local_ssrc,
+                clock_rate,
+                self.sender_id.clone(),
+                to_id,
+                track_kind,
+                shutdown_rx,
             );
         }
     }

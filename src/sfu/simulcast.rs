@@ -44,11 +44,22 @@ pub struct Forwarding {
     pub keyframe_request: Option<u32>,
 }
 
-/// A layer that sent no packet for this long counts as stopped. A sender pauses its top layer when its upload is
-/// congested; a still screen share still sends a frame about every second, so this is well above that.
-const LAYER_STALL: Duration = Duration::from_secs(3);
-/// While the forwarder waits for a keyframe, it asks the sender again at most this often.
+/// A layer that sent nothing for this long is not offered at all.
+const LAYER_GONE: Duration = Duration::from_secs(3);
+/// The forwarded layer counts as stopped after this much silence while another layer keeps sending frames. A
+/// sender pauses its top layer when its upload is congested.
+const CURRENT_LAYER_STALL: Duration = Duration::from_millis(750);
+/// Frames another layer must send during that silence. A still screen share sends a frame about every second on
+/// all layers at once, so its quiet top layer never counts as stopped.
+const STALL_FRAMES: u32 = 10;
+/// Frames in a row a stopped layer must send before the forwarder returns to it, so a layer that the sender
+/// keeps pausing and resuming does not make the picture switch back and forth.
+const RECOVER_FRAMES: u32 = 30;
+/// While the forwarder waits for a keyframe of one layer, it asks the sender again at most this often.
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+/// Packets of the current layer this far before the switch keyframe are late duplicates and are dropped; past
+/// this window the check stops, so sequence numbers can wrap.
+const REORDER_WINDOW: i16 = 512;
 
 /// Last packet sent to the receiver, which the next switch continues from.
 #[derive(Clone, Copy)]
@@ -56,6 +67,19 @@ struct LastSent {
     sequence_number: u16,
     timestamp: u32,
     at: Instant,
+}
+
+/// What the forwarder has seen of one layer.
+#[derive(Clone, Copy, Default)]
+struct LayerActivity {
+    last_seen: Option<Instant>,
+    last_timestamp: Option<u32>,
+    /// Frames since the layer resumed after a silence of `CURRENT_LAYER_STALL` or more.
+    streak: u32,
+    /// Frames since the forwarded layer last sent a packet.
+    frames_since_current: u32,
+    /// The forwarder left this layer because it stopped; it returns after `RECOVER_FRAMES` in a row.
+    stopped: bool,
 }
 
 /// Per-receiver state for one published track: which layer it forwards, and the offsets that turn the
@@ -66,13 +90,14 @@ pub struct LayerForwarder {
     target: Option<Layer>,
     /// Layer and SSRC currently forwarded.
     current: Option<(Layer, u32)>,
-    /// First sequence number of the current layer after the last switch; older packets of it are dropped.
-    switched_at: u16,
+    /// Sequence number of the switch keyframe while late packets from before it can still arrive.
+    drop_before: Option<u16>,
     sequence_offset: u16,
     timestamp_offset: u32,
     last_sent: Option<LastSent>,
-    last_seen: [Option<Instant>; 3],
-    last_keyframe_request: Option<Instant>,
+    activity: [LayerActivity; 3],
+    /// The layer whose keyframe was last requested, and when.
+    keyframe_requested: Option<(Layer, Instant)>,
 }
 
 impl LayerForwarder {
@@ -82,12 +107,12 @@ impl LayerForwarder {
             clock_rate,
             target: Some(Layer::High),
             current: None,
-            switched_at: 0,
+            drop_before: None,
             sequence_offset: 0,
             timestamp_offset: 0,
             last_sent: None,
-            last_seen: [None; 3],
-            last_keyframe_request: None,
+            activity: [LayerActivity::default(); 3],
+            keyframe_requested: None,
         }
     }
 
@@ -105,12 +130,15 @@ impl LayerForwarder {
     }
 
     pub fn forward(&mut self, packet: &LayerPacket, now: Instant) -> Forwarding {
-        self.last_seen[packet.layer as usize] = Some(now);
+        self.record_activity(packet, now);
         let Some(target) = self.target else {
             return Forwarding::default();
         };
-        let wanted = self.wanted_layer(target, now).unwrap_or(packet.layer);
         let current = self.current.map(|(layer, _)| layer);
+        let wanted = self
+            .wanted_layer(target, now)
+            .or(current)
+            .unwrap_or(packet.layer);
 
         if wanted != packet.layer || current == Some(packet.layer) {
             return Forwarding {
@@ -127,11 +155,11 @@ impl LayerForwarder {
                 keyframe_request: None,
             };
         }
-        let due = self
-            .last_keyframe_request
-            .is_none_or(|sent| now.duration_since(sent) >= KEYFRAME_REQUEST_INTERVAL);
+        let due = self.keyframe_requested.is_none_or(|(layer, sent)| {
+            layer != packet.layer || now.duration_since(sent) >= KEYFRAME_REQUEST_INTERVAL
+        });
         if due {
-            self.last_keyframe_request = Some(now);
+            self.keyframe_requested = Some((packet.layer, now));
         }
         Forwarding {
             packet: None,
@@ -139,23 +167,65 @@ impl LayerForwarder {
         }
     }
 
-    /// The highest live layer at or below the target, else the lowest live one above it.
+    fn record_activity(&mut self, packet: &LayerPacket, now: Instant) {
+        let current = self.current.map(|(layer, _)| layer);
+        let activity = &mut self.activity[packet.layer as usize];
+        if activity
+            .last_seen
+            .is_none_or(|seen| now.duration_since(seen) >= CURRENT_LAYER_STALL)
+        {
+            activity.streak = 0;
+        }
+        if activity.last_timestamp != Some(packet.packet.header.timestamp) {
+            activity.streak += 1;
+            activity.frames_since_current += 1;
+        }
+        activity.last_seen = Some(now);
+        activity.last_timestamp = Some(packet.packet.header.timestamp);
+        if activity.stopped && activity.streak >= RECOVER_FRAMES {
+            activity.stopped = false;
+        }
+
+        if current == Some(packet.layer) {
+            for activity in &mut self.activity {
+                activity.frames_since_current = 0;
+            }
+        } else if let Some(current) = current {
+            let others_play = self
+                .activity
+                .iter()
+                .any(|activity| activity.frames_since_current >= STALL_FRAMES);
+            let current = &mut self.activity[current as usize];
+            let silent = current
+                .last_seen
+                .is_none_or(|seen| now.duration_since(seen) >= CURRENT_LAYER_STALL);
+            if silent && others_play {
+                current.stopped = true;
+            }
+        }
+    }
+
+    /// The highest available layer at or below the target, else the lowest available one above it. A layer is
+    /// available when it sent something recently and has not stopped.
     fn wanted_layer(&self, target: Layer, now: Instant) -> Option<Layer> {
-        let live = |layer: &Layer| {
-            self.last_seen[*layer as usize]
-                .is_some_and(|seen| now.duration_since(seen) < LAYER_STALL)
+        let available = |layer: &Layer| {
+            let activity = &self.activity[*layer as usize];
+            !activity.stopped
+                && activity
+                    .last_seen
+                    .is_some_and(|seen| now.duration_since(seen) < LAYER_GONE)
         };
         let layers = [Layer::Low, Layer::Medium, Layer::High];
         layers
             .iter()
             .rev()
             .filter(|layer| **layer <= target)
-            .find(|layer| live(layer))
+            .find(|layer| available(layer))
             .or_else(|| {
                 layers
                     .iter()
                     .filter(|layer| **layer > target)
-                    .find(|layer| live(layer))
+                    .find(|layer| available(layer))
             })
             .copied()
     }
@@ -177,15 +247,24 @@ impl LayerForwarder {
                 .wrapping_sub(header.timestamp);
         }
         self.current = Some((packet.layer, packet.ssrc));
-        self.switched_at = header.sequence_number;
-        self.last_keyframe_request = None;
+        self.drop_before = Some(header.sequence_number);
+        self.keyframe_requested = None;
+        for activity in &mut self.activity {
+            activity.frames_since_current = 0;
+        }
     }
 
     fn rewrite(&mut self, packet: &LayerPacket, now: Instant) -> Option<RtpPacket> {
         let mut forwarded = packet.packet.clone();
         let header = &mut forwarded.header;
-        if (header.sequence_number.wrapping_sub(self.switched_at) as i16) < 0 {
-            return None;
+        if let Some(switch_sequence) = self.drop_before {
+            let distance = header.sequence_number.wrapping_sub(switch_sequence) as i16;
+            if distance < 0 {
+                return None;
+            }
+            if distance > REORDER_WINDOW {
+                self.drop_before = None;
+            }
         }
         header.sequence_number = header.sequence_number.wrapping_add(self.sequence_offset);
         header.timestamp = header.timestamp.wrapping_add(self.timestamp_offset);
@@ -404,39 +483,233 @@ mod tests {
         );
     }
 
+    /// Sends one frame of each layer per step, `step` apart, for `frames` steps starting at `from`.
+    fn send_frames(
+        forwarder: &mut LayerForwarder,
+        layers: &[Layer],
+        from: Instant,
+        first_frame: u32,
+        frames: u32,
+        step: Duration,
+    ) -> Vec<Forwarding> {
+        let mut results = Vec::new();
+        for frame in first_frame..first_frame + frames {
+            let at = from + step * (frame - first_frame);
+            for layer in layers {
+                let seq = (frame % 65_536) as u16;
+                results.push(forwarder.forward(&packet(*layer, seq, frame * 3_000, false), at));
+            }
+        }
+        results
+    }
+
+    const FRAME: Duration = Duration::from_millis(33);
+
     #[test]
-    fn falls_back_to_a_lower_layer_when_the_selected_one_stops() {
+    fn falls_back_soon_after_the_selected_layer_stops_while_a_lower_one_plays() {
         let start = Instant::now();
         let mut forwarder = LayerForwarder::new(90_000);
-        forwarder.forward(&packet(Layer::High, 100, 9_000, true), start);
-        forwarder.forward(&packet(Layer::Medium, 50, 2_000, true), start);
-
-        // The sender stops the top layer, for example when its upload is congested.
-        let stalled = start + Duration::from_secs(4);
-        let waiting = forwarder.forward(&packet(Layer::Medium, 51, 5_000, false), stalled);
-        assert!(waiting.packet.is_none());
-        assert_eq!(waiting.keyframe_request, Some(MEDIUM));
-        let switched = forwarder.forward(&packet(Layer::Medium, 52, 8_000, true), stalled);
-        assert_eq!(
-            out(&switched).map(|(ssrc, seq, _)| (ssrc, seq)),
-            Some((MEDIUM, 101))
+        forwarder.forward(&packet(Layer::High, 0, 0, true), start);
+        send_frames(
+            &mut forwarder,
+            &[Layer::Medium, Layer::High],
+            start,
+            1,
+            30,
+            FRAME,
         );
+        assert_eq!(forwarder.source_ssrc(), Some(HIGH));
 
-        // When the top layer comes back, the forwarder returns to it at its next keyframe.
-        let resumed = stalled + Duration::from_millis(500);
+        // The sender stops the top layer, for example when its upload is congested; the half layer keeps playing.
+        let stopped = start + FRAME * 30;
+        let half_a_second = send_frames(&mut forwarder, &[Layer::Medium], stopped, 31, 15, FRAME);
+        assert!(
+            half_a_second
+                .iter()
+                .all(|forwarding| forwarding.keyframe_request.is_none())
+        );
+        let requests: Vec<_> = send_frames(
+            &mut forwarder,
+            &[Layer::Medium],
+            stopped + FRAME * 15,
+            46,
+            15,
+            FRAME,
+        )
+        .into_iter()
+        .filter_map(|forwarding| forwarding.keyframe_request)
+        .collect();
+        assert_eq!(requests.first(), Some(&MEDIUM));
+
+        let at = stopped + FRAME * 30;
+        let switched = forwarder.forward(&packet(Layer::Medium, 61, 61 * 3_000, true), at);
+        assert!(switched.packet.is_some());
+        assert_eq!(forwarder.source_ssrc(), Some(MEDIUM));
+        assert!(at.duration_since(stopped) < Duration::from_millis(1_100));
+    }
+
+    #[test]
+    fn returns_to_a_stopped_layer_only_after_it_plays_steadily_again() {
+        let start = Instant::now();
+        let mut forwarder = LayerForwarder::new(90_000);
+        forwarder.forward(&packet(Layer::High, 0, 0, true), start);
+        send_frames(
+            &mut forwarder,
+            &[Layer::Medium, Layer::High],
+            start,
+            1,
+            30,
+            FRAME,
+        );
+        send_frames(
+            &mut forwarder,
+            &[Layer::Medium],
+            start + FRAME * 30,
+            31,
+            40,
+            FRAME,
+        );
+        forwarder.forward(
+            &packet(Layer::Medium, 71, 71 * 3_000, true),
+            start + FRAME * 70,
+        );
+        assert_eq!(forwarder.source_ssrc(), Some(MEDIUM));
+
+        // The top layer flickers back for a few frames: the forwarder stays on the half layer.
+        let flicker = send_frames(
+            &mut forwarder,
+            &[Layer::Medium, Layer::High],
+            start + FRAME * 71,
+            72,
+            10,
+            FRAME,
+        );
+        assert!(
+            flicker
+                .iter()
+                .all(|forwarding| forwarding.keyframe_request.is_none())
+        );
+        send_frames(
+            &mut forwarder,
+            &[Layer::Medium],
+            start + FRAME * 81,
+            82,
+            30,
+            FRAME,
+        );
+        assert_eq!(forwarder.source_ssrc(), Some(MEDIUM));
+
+        // Once it plays steadily for about a second, the forwarder asks for its keyframe and returns to it.
+        let steady = send_frames(
+            &mut forwarder,
+            &[Layer::Medium, Layer::High],
+            start + FRAME * 111,
+            112,
+            40,
+            FRAME,
+        );
+        let first_request = steady
+            .iter()
+            .position(|forwarding| forwarding.keyframe_request == Some(HIGH));
+        assert!(first_request.is_some_and(|index| index >= 2 * 25));
+        forwarder.forward(
+            &packet(Layer::High, 152, 152 * 3_000, true),
+            start + FRAME * 152,
+        );
+        assert_eq!(forwarder.source_ssrc(), Some(HIGH));
+    }
+
+    #[test]
+    fn a_still_screen_share_stays_on_the_top_layer() {
+        let start = Instant::now();
+        let mut forwarder = LayerForwarder::new(90_000);
+        forwarder.forward(&packet(Layer::High, 0, 0, true), start);
+        // One frame a second, each sent on the half layer just before the full one.
+        let results = send_frames(
+            &mut forwarder,
+            &[Layer::Medium, Layer::High],
+            start,
+            1,
+            20,
+            Duration::from_secs(1),
+        );
+        assert!(
+            results
+                .iter()
+                .all(|forwarding| forwarding.keyframe_request.is_none())
+        );
+        assert_eq!(forwarder.source_ssrc(), Some(HIGH));
+    }
+
+    #[test]
+    fn asks_for_the_wanted_layer_at_once_when_it_changes() {
+        let start = Instant::now();
+        let mut forwarder = LayerForwarder::new(90_000);
+
         assert_eq!(
             forwarder
-                .forward(&packet(Layer::High, 300, 90_000, false), resumed)
+                .forward(&packet(Layer::Low, 1, 0, false), start)
+                .keyframe_request,
+            Some(LOW)
+        );
+        let soon = start + Duration::from_millis(50);
+        assert_eq!(
+            forwarder
+                .forward(&packet(Layer::High, 1, 0, false), soon)
                 .keyframe_request,
             Some(HIGH)
         );
+    }
+
+    #[test]
+    fn keeps_forwarding_across_sequence_number_wraps() {
+        let start = Instant::now();
+        let mut audio = LayerForwarder::new(48_000);
+        for index in 0..70_000u32 {
+            let seq = 60_000u16.wrapping_add(index as u16);
+            let forwarding = audio.forward(&packet(Layer::High, seq, index * 960, true), start);
+            assert_eq!(
+                out(&forwarding).map(|(_, out_seq, _)| out_seq),
+                Some(seq),
+                "audio packet {index}"
+            );
+        }
+
+        let mut video = LayerForwarder::new(90_000);
+        video.forward(&packet(Layer::Low, 10, 0, true), start);
+        video.forward(&packet(Layer::High, 64_999, 0, false), start);
+        let switched = video.forward(&packet(Layer::High, 65_000, 3_000, true), start);
+        let first = out(&switched).unwrap().1;
+        for index in 1..70_000u32 {
+            let seq = 65_000u16.wrapping_add(index as u16);
+            let forwarding =
+                video.forward(&packet(Layer::High, seq, 3_000 + index * 30, false), start);
+            assert_eq!(
+                out(&forwarding).map(|(_, out_seq, _)| out_seq),
+                Some(first.wrapping_add(index as u16)),
+                "video packet {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn drops_late_packets_from_before_a_switch() {
+        let start = Instant::now();
+        let mut forwarder = LayerForwarder::new(90_000);
+        forwarder.forward(&packet(Layer::Low, 10, 0, true), start);
+        forwarder.forward(&packet(Layer::High, 400, 0, true), start);
         assert!(
             forwarder
-                .forward(&packet(Layer::High, 301, 93_000, true), resumed)
+                .forward(&packet(Layer::High, 401, 0, false), start)
                 .packet
                 .is_some()
         );
-        assert_eq!(forwarder.source_ssrc(), Some(HIGH));
+        assert!(
+            forwarder
+                .forward(&packet(Layer::High, 399, 0, false), start)
+                .packet
+                .is_none()
+        );
     }
 
     #[test]
