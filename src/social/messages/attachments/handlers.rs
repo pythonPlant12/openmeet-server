@@ -89,6 +89,18 @@ pub(super) async fn create_message_with_attachments(
     }
     let (content, reply_to_sequence, pending_attachments) =
         parse_attachment_message(multipart, conversation_id).await?;
+    if let ChatActor::Guest(guest) = &actor {
+        let bytes = pending_attachments
+            .iter()
+            .map(|attachment| attachment.bytes.len() as u64)
+            .sum();
+        if !state.guest_passes.allow_upload(guest, bytes) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many uploads. Try again later.",
+            ));
+        }
+    }
 
     let storage = state.object_storage.clone();
     let uploaded_attachments = upload_attachments(storage.as_ref(), pending_attachments).await?;
@@ -110,10 +122,13 @@ pub(super) async fn create_message_with_attachments(
 
     let attachments = &uploaded_attachments;
     let sender = &actor;
+    let app = &state;
     let result: ApiResult<(ConversationMessage, String, Recipients)> = conn
         .transaction(async move |conn| {
-            // Membership and reply target can change while multipart data is being received.
+            // Membership and reply target can change while multipart data is being received, and a guest
+            // may have left the room.
             authorize_chat_actor(conn, conversation_id, sender, ConversationAccess::Write).await?;
+            sender.ensure_still_connected(app).await?;
             if let Some(sequence) = reply_to_sequence {
                 ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             }

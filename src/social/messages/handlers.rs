@@ -66,9 +66,11 @@ pub(super) async fn create_message(
     authorize_sender(&state, &mut conn, &actor).await?;
 
     let sender = &actor;
+    let app = &state;
     let (message, sender_nickname, recipients) = conn
         .transaction(async move |conn| {
             authorize_chat_actor(conn, conversation_id, sender, ConversationAccess::Write).await?;
+            sender.ensure_still_connected(app).await?;
             if let Some(sequence) = reply_to_sequence {
                 ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             }
@@ -437,6 +439,7 @@ async fn reply_previews(
                     MessageReplyPreview {
                         sequence,
                         sender_id: sender_key(sender_id, sender_guest_id),
+                        sender_is_guest: sender_id.is_none(),
                         sender_name,
                         sender_nickname: sender_nickname.unwrap_or_default(),
                         content: excerpt(&content),

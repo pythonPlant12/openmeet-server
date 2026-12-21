@@ -3,7 +3,7 @@
 //! features call.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -120,17 +120,53 @@ pub(crate) fn authorize_meeting_chat_guest(
     }
 }
 
+/// How long a meeting chat change waits before guests hear of it, so a burst of changes reaches each guest as
+/// one reload.
+const GUEST_UPDATE_DELAY: Duration = Duration::from_millis(500);
+
+/// Rooms with a guest update waiting to go out.
+#[derive(Default)]
+struct PendingGuestUpdates {
+    rooms: Mutex<HashSet<String>>,
+}
+
+impl PendingGuestUpdates {
+    /// Marks the room as waiting. Returns `false` when it already was, so the waiting update covers this change.
+    fn claim(&self, room_id: &str) -> bool {
+        self.rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(room_id.to_string())
+    }
+
+    fn release(&self, room_id: &str) {
+        self.rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(room_id);
+    }
+}
+
 /// Tells the guests in the room that its meeting chat changed, so they reload it. Guests have no social
-/// events connection; signed-in people learn it there. Runs in the background: the room lock can be busy
-/// while someone joins, and the caller's response must not wait for it.
+/// events connection; signed-in people learn it there. Changes within [`GUEST_UPDATE_DELAY`] share one update,
+/// so a busy chat does not make every guest reload on every message. Runs in the background: the room lock can
+/// be busy while someone joins, and the caller's response must not wait for it.
 pub(crate) fn notify_meeting_chat_guests(
     room_repo: &Arc<dyn RoomRepository>,
     room_id: &str,
     conversation_id: Uuid,
 ) {
+    static PENDING: OnceLock<PendingGuestUpdates> = OnceLock::new();
+    let pending = PENDING.get_or_init(Default::default);
+    if !pending.claim(room_id) {
+        return;
+    }
     let room_repo = Arc::clone(room_repo);
     let room_id = room_id.to_string();
     tokio::spawn(async move {
+        tokio::time::sleep(GUEST_UPDATE_DELAY).await;
+        // Released before sending: a change after this point gets its own update.
+        pending.release(&room_id);
         let Some(room) = room_repo.get_room(&room_id).await else {
             return;
         };
@@ -362,8 +398,9 @@ async fn is_invited(
 #[cfg(test)]
 mod tests {
     use super::{
-        MeetingRoomAdmission, admission_without_password, authorize_meeting_chat_guest,
-        failed_password_attempts, is_valid_room_id, meeting_chat_allows,
+        MeetingRoomAdmission, PendingGuestUpdates, admission_without_password,
+        authorize_meeting_chat_guest, failed_password_attempts, is_valid_room_id,
+        meeting_chat_allows,
     };
     use crate::{
         auth::guest_passes::MeetingChatGuest,
@@ -399,6 +436,18 @@ mod tests {
         assert!(authorize_meeting_chat_guest("room-1", &guest).is_ok());
         assert!(authorize_meeting_chat_guest("room-2", &guest).is_err());
         assert!(authorize_meeting_chat_guest("room-1-extra", &guest).is_err());
+    }
+
+    #[test]
+    fn changes_to_a_rooms_meeting_chat_share_one_pending_guest_update() {
+        let pending = PendingGuestUpdates::default();
+
+        assert!(pending.claim("room-1"));
+        assert!(!pending.claim("room-1"));
+        assert!(pending.claim("room-2"));
+
+        pending.release("room-1");
+        assert!(pending.claim("room-1"));
     }
 
     #[test]

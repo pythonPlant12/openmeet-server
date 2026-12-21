@@ -45,7 +45,9 @@ pub(super) struct ConversationMessageResponse {
 #[serde(rename_all = "camelCase")]
 pub(super) struct MessageReplyPreview {
     pub(super) sequence: i64,
+    /// The sender's account, or a guest's in-room ID when `sender_is_guest`.
     pub(super) sender_id: Uuid,
+    pub(super) sender_is_guest: bool,
     pub(super) sender_name: String,
     pub(super) sender_nickname: String,
     /// A short excerpt; the full quoted message stays in the conversation history.
@@ -87,6 +89,7 @@ mod tests {
         let mut preview = MessageReplyPreview {
             sequence: 1,
             sender_id: Uuid::nil(),
+            sender_is_guest: false,
             sender_name: "Ada".to_string(),
             sender_nickname: "ada".to_string(),
             content: "Attachment".to_string(),
@@ -105,6 +108,7 @@ mod tests {
             serde_json::json!({
                 "sequence": 1,
                 "senderId": "00000000-0000-0000-0000-000000000000",
+                "senderIsGuest": false,
                 "senderName": "Ada",
                 "senderNickname": "ada",
                 "content": "Attachment",

@@ -88,6 +88,21 @@ impl ChatActor {
             Self::Guest(_) => None,
         }
     }
+
+    /// Checks again that a guest's pass is live and their connection still in the room, for a write that
+    /// commits after a slow request such as an upload, during which the guest may have left. Fails with 401
+    /// like the extractor. A signed-in user always passes.
+    pub(crate) async fn ensure_still_connected(&self, state: &AppState) -> ApiResult<()> {
+        match self {
+            Self::User(_) => Ok(()),
+            Self::Guest(guest)
+                if state.guest_passes.is_live(guest) && is_in_room(state, guest).await =>
+            {
+                Ok(())
+            }
+            Self::Guest(_) => Err(guest_pass_rejection()),
+        }
+    }
 }
 
 const GUEST_SCHEME: &str = "Guest ";

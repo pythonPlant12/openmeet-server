@@ -151,6 +151,7 @@ async fn attachment_page(
             |(attachment, (sender_id, sender_guest_id, sender_name, created_at))| SharedMediaItem {
                 sequence: attachment.message_sequence,
                 sender_id: sender_key(sender_id, sender_guest_id),
+                sender_is_guest: sender_id.is_none(),
                 sender_name,
                 created_at,
                 attachment: Some(MessageAttachmentResponse {
@@ -213,6 +214,7 @@ async fn link_page(
                 SharedMediaItem {
                     sequence,
                     sender_id: sender_key(sender_id, sender_guest_id),
+                    sender_is_guest: sender_id.is_none(),
                     sender_name,
                     created_at,
                     attachment: None,

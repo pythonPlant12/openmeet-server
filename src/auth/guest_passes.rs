@@ -16,10 +16,16 @@ use std::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-/// Messages one guest may send within [`MESSAGE_RATE_WINDOW`]. Guests are anonymous, so each pass has a
-/// budget, as the chat over signaling had.
+/// Messages one guest may send within [`MESSAGE_RATE_WINDOW`]. Guests are anonymous and any guest connection
+/// gets a pass, so each pass and each room has a budget, as the chat over signaling had.
 const MESSAGE_RATE_LIMIT: usize = 10;
+/// Messages all guests of one room may send together within [`MESSAGE_RATE_WINDOW`].
+const ROOM_MESSAGE_LIMIT: usize = 50;
 const MESSAGE_RATE_WINDOW: Duration = Duration::from_secs(5);
+/// Attachment bytes one guest, and all guests of one room together, may upload within [`UPLOAD_WINDOW`].
+const PASS_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+const ROOM_UPLOAD_BYTES: u64 = 150 * 1024 * 1024;
+const UPLOAD_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 type TokenHash = [u8; 32];
 
@@ -33,12 +39,71 @@ pub struct GuestPasses {
 struct Passes {
     by_token: HashMap<TokenHash, GuestPass>,
     token_by_participant: HashMap<String, TokenHash>,
+    /// Per room, so leaving and rejoining does not reset it. A room's entry goes once its windows are empty.
+    rooms: HashMap<String, RoomBudgets>,
 }
 
 struct GuestPass {
     guest: MeetingChatGuest,
     last_read_sequence: i64,
-    recent_messages: VecDeque<Instant>,
+    messages: Budget,
+    uploads: Budget,
+}
+
+struct RoomBudgets {
+    messages: Budget,
+    uploads: Budget,
+}
+
+impl Default for RoomBudgets {
+    fn default() -> Self {
+        Self {
+            messages: Budget::new(ROOM_MESSAGE_LIMIT as u64, MESSAGE_RATE_WINDOW),
+            uploads: Budget::new(ROOM_UPLOAD_BYTES, UPLOAD_WINDOW),
+        }
+    }
+}
+
+/// A sliding-window allowance: at most `limit` in total within `window`.
+struct Budget {
+    limit: u64,
+    window: Duration,
+    spent: VecDeque<(Instant, u64)>,
+}
+
+impl Budget {
+    fn new(limit: u64, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            spent: VecDeque::new(),
+        }
+    }
+
+    fn forget_expired(&mut self, now: Instant) {
+        while self
+            .spent
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= self.window)
+        {
+            self.spent.pop_front();
+        }
+    }
+
+    fn fits(&mut self, now: Instant, amount: u64) -> bool {
+        self.forget_expired(now);
+        let used: u64 = self.spent.iter().map(|(_, amount)| amount).sum();
+        used.saturating_add(amount) <= self.limit
+    }
+
+    fn spend(&mut self, now: Instant, amount: u64) {
+        self.spent.push_back((now, amount));
+    }
+
+    fn is_empty(&mut self, now: Instant) -> bool {
+        self.forget_expired(now);
+        self.spent.is_empty()
+    }
 }
 
 /// A connected guest whose pass the request carries: the room they are in, their in-room identity (the SFU
@@ -95,7 +160,8 @@ impl GuestPasses {
                 name: name.to_string(),
             },
             last_read_sequence: 0,
-            recent_messages: VecDeque::with_capacity(MESSAGE_RATE_LIMIT),
+            messages: Budget::new(MESSAGE_RATE_LIMIT as u64, MESSAGE_RATE_WINDOW),
+            uploads: Budget::new(PASS_UPLOAD_BYTES, UPLOAD_WINDOW),
         };
         let mut passes = self.lock();
         let hash = hash_token(&token);
@@ -139,24 +205,63 @@ impl GuestPasses {
         });
     }
 
-    /// Records a message the guest sends, unless it would exceed their budget. Returns whether to send it.
+    /// Whether the guest's pass is still live: their connection has not left.
+    pub(crate) fn is_live(&self, guest: &MeetingChatGuest) -> bool {
+        self.with_pass(guest, |pass| pass.guest == *guest)
+            .unwrap_or(false)
+    }
+
+    /// Records a message the guest sends, unless it would exceed their budget or their room's. Returns whether
+    /// to send it.
     pub(crate) fn allow_message(&self, guest: &MeetingChatGuest) -> bool {
-        self.with_pass(guest, |pass| {
-            let now = Instant::now();
-            let recent = &mut pass.recent_messages;
-            while recent
-                .front()
-                .is_some_and(|sent_at| now.duration_since(*sent_at) >= MESSAGE_RATE_WINDOW)
-            {
-                recent.pop_front();
-            }
-            if recent.len() >= MESSAGE_RATE_LIMIT {
-                return false;
-            }
-            recent.push_back(now);
-            true
-        })
-        .unwrap_or(false)
+        self.spend(
+            guest,
+            1,
+            |pass| &mut pass.messages,
+            |room| &mut room.messages,
+        )
+    }
+
+    /// Records attachment bytes the guest uploads, unless they would exceed their budget or their room's.
+    /// Returns whether to store them.
+    pub(crate) fn allow_upload(&self, guest: &MeetingChatGuest, bytes: u64) -> bool {
+        self.spend(
+            guest,
+            bytes,
+            |pass| &mut pass.uploads,
+            |room| &mut room.uploads,
+        )
+    }
+
+    /// Spends `amount` from the pass's budget and the room's together, or from neither when either is short.
+    fn spend(
+        &self,
+        guest: &MeetingChatGuest,
+        amount: u64,
+        pass_budget: impl Fn(&mut GuestPass) -> &mut Budget,
+        room_budget: impl Fn(&mut RoomBudgets) -> &mut Budget,
+    ) -> bool {
+        let now = Instant::now();
+        let mut passes = self.lock();
+        let Passes {
+            by_token,
+            token_by_participant,
+            rooms,
+        } = &mut *passes;
+        let Some(pass) = token_by_participant
+            .get(&guest.guest_id.to_string())
+            .and_then(|hash| by_token.get_mut(hash))
+        else {
+            return false;
+        };
+        rooms.retain(|_, room| !(room.messages.is_empty(now) && room.uploads.is_empty(now)));
+        let room = rooms.entry(pass.guest.room_id.clone()).or_default();
+        let fits = pass_budget(pass).fits(now, amount) && room_budget(room).fits(now, amount);
+        if fits {
+            pass_budget(pass).spend(now, amount);
+            room_budget(room).spend(now, amount);
+        }
+        fits
     }
 
     fn with_pass<T>(
@@ -187,7 +292,9 @@ fn hash_token(token: &str) -> TokenHash {
 mod tests {
     use uuid::Uuid;
 
-    use super::{GuestPasses, MESSAGE_RATE_LIMIT};
+    use super::{
+        GuestPasses, MESSAGE_RATE_LIMIT, PASS_UPLOAD_BYTES, ROOM_MESSAGE_LIMIT, ROOM_UPLOAD_BYTES,
+    };
 
     fn participant() -> String {
         Uuid::new_v4().to_string()
@@ -263,6 +370,70 @@ mod tests {
         passes.mark_read(&guest, 5);
 
         assert_eq!(passes.last_read_sequence(&guest), 12);
+    }
+
+    #[test]
+    fn a_room_has_one_message_budget_for_all_its_guests() {
+        let passes = GuestPasses::new();
+        let guests: Vec<_> = (0..ROOM_MESSAGE_LIMIT / MESSAGE_RATE_LIMIT + 1)
+            .map(|_| {
+                let token = passes.issue("room-1", &participant(), "Guest").unwrap();
+                passes.find(&token).unwrap()
+            })
+            .collect();
+
+        let sent = guests
+            .iter()
+            .flat_map(|guest| (0..MESSAGE_RATE_LIMIT).map(move |_| guest))
+            .filter(|guest| passes.allow_message(guest))
+            .count();
+
+        assert_eq!(sent, ROOM_MESSAGE_LIMIT);
+        let elsewhere = passes.find(&passes.issue("room-2", &participant(), "Bob").unwrap());
+        assert!(passes.allow_message(&elsewhere.unwrap()));
+    }
+
+    #[test]
+    fn guests_have_an_upload_budget_per_pass_and_per_room() {
+        let passes = GuestPasses::new();
+        let first = passes
+            .find(&passes.issue("room-1", &participant(), "Ada").unwrap())
+            .unwrap();
+
+        assert!(passes.allow_upload(&first, PASS_UPLOAD_BYTES));
+        assert!(!passes.allow_upload(&first, 1));
+
+        let mut room_total = PASS_UPLOAD_BYTES;
+        while room_total + PASS_UPLOAD_BYTES <= ROOM_UPLOAD_BYTES {
+            let guest = passes
+                .find(&passes.issue("room-1", &participant(), "Guest").unwrap())
+                .unwrap();
+            assert!(passes.allow_upload(&guest, PASS_UPLOAD_BYTES));
+            room_total += PASS_UPLOAD_BYTES;
+        }
+        let late = passes
+            .find(&passes.issue("room-1", &participant(), "Late").unwrap())
+            .unwrap();
+        assert!(!passes.allow_upload(&late, ROOM_UPLOAD_BYTES - room_total + 1));
+
+        let elsewhere = passes
+            .find(&passes.issue("room-2", &participant(), "Bob").unwrap())
+            .unwrap();
+        assert!(passes.allow_upload(&elsewhere, PASS_UPLOAD_BYTES));
+    }
+
+    #[test]
+    fn a_guest_is_live_only_while_their_pass_is() {
+        let passes = GuestPasses::new();
+        let participant_id = participant();
+        let guest = passes
+            .find(&passes.issue("room-1", &participant_id, "Ada").unwrap())
+            .unwrap();
+        assert!(passes.is_live(&guest));
+
+        passes.revoke(&participant_id);
+
+        assert!(!passes.is_live(&guest));
     }
 
     #[test]

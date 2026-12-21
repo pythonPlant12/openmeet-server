@@ -264,6 +264,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     tokio::select! {
         _ = &mut send_task => {
             recv_task.abort();
+            // Wait until the receiver has stopped, so a join it was finishing (and the guest pass it issues)
+            // cannot land after the cleanup and revocation below.
+            let _ = (&mut recv_task).await;
             cleanup_participant_connection(&room_repo, None, &participant_id).await;
         }
         result = &mut recv_task => {
