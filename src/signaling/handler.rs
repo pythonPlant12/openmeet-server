@@ -747,7 +747,9 @@ async fn handle_message(
                                 let sender_pc = Arc::clone(&sender_peer_connection);
 
                                 tokio::spawn(async move {
-                                    if let Some(room_lock) = Some(room_lock) {
+                                    // Registering takes the room lock only briefly; adding the track to
+                                    // every receiver's peer connection runs after it is released.
+                                    let forwarding = {
                                         let mut room = room_lock.write().await;
                                         if !room.has_active_participant(
                                             &participant_id,
@@ -761,7 +763,9 @@ async fn handle_message(
                                             receiver,
                                             sender_pc,
                                         )
-                                        .await;
+                                    };
+                                    if let Some(forwarding) = forwarding {
+                                        forwarding.run().await;
                                     }
                                 });
                             });
@@ -917,7 +921,7 @@ async fn handle_message(
                                                     Arc<webrtc::peer_connection::RTCPeerConnection>,
                                                     u32,
                                                     tokio::sync::broadcast::Sender<
-                                                        webrtc::rtp::packet::Packet,
+                                                        crate::sfu::simulcast::LayerPacket,
                                                     >,
                                                 )>,
                                             )> =
@@ -1013,7 +1017,7 @@ async fn handle_message(
                                                         Arc<RTCPeerConnection>,
                                                         u32,
                                                         tokio::sync::broadcast::Sender<
-                                                            webrtc::rtp::packet::Packet,
+                                                            crate::sfu::simulcast::LayerPacket,
                                                         >,
                                                     )> = Vec::new();
 
@@ -1279,6 +1283,10 @@ async fn handle_message(
                                                                     Arc::clone(&sender_pc),
                                                                     sender_ssrc,
                                                                     local_ssrc,
+                                                                    track_remote
+                                                                        .codec()
+                                                                        .capability
+                                                                        .clock_rate,
                                                                     from_id.clone(),
                                                                     to_id.clone(),
                                                                     track_kind,
