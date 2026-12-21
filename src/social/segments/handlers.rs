@@ -19,7 +19,7 @@ use crate::{
     common::{ApiError, ApiResult},
     schema::{chat_segment_conversations, chat_segments},
     social::{
-        conversations::services::authorize_conversation_access, events::services::SocialResource,
+        conversations::services::authorize_listed_conversation, events::services::SocialResource,
     },
 };
 
@@ -83,7 +83,7 @@ pub(super) async fn create_segment(
     }
     let mut conn = state.pool.get().await?;
     for &conversation_id in &conversation_ids {
-        authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+        authorize_listed_conversation(&mut conn, conversation_id, user_id).await?;
     }
 
     let initial_ids = &conversation_ids;
@@ -180,7 +180,7 @@ pub(super) async fn add_conversation(
 ) -> ApiResult<StatusCode> {
     let mut conn = state.pool.get().await?;
     ensure_own_segment(&mut conn, segment_id, user.id()).await?;
-    authorize_conversation_access(&mut conn, conversation_id, user.id()).await?;
+    authorize_listed_conversation(&mut conn, conversation_id, user.id()).await?;
     insert_conversation(&mut conn, segment_id, conversation_id).await?;
     publish(&state, user.id());
     Ok(StatusCode::NO_CONTENT)

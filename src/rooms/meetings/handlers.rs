@@ -20,8 +20,8 @@ use super::{
         MeetingRoomSettingsRequest, PasswordRequest,
     },
     services::{
-        MeetingRoomAdmission, admission_for, admit_to_meeting_room, find_room, is_eligible,
-        is_valid_room_id,
+        MeetingRoomAdmission, admission_for, admit_to_meeting_room, authorize_meeting_chat,
+        find_room, is_eligible, is_valid_room_id,
     },
 };
 use crate::{
@@ -33,9 +33,13 @@ use crate::{
     },
     common::{ApiError, ApiResult},
     schema::{
-        meeting_participants, meeting_room_invitations, meeting_rooms, meeting_sessions, users,
+        call_sessions, meeting_participants, meeting_room_invitations, meeting_rooms,
+        meeting_sessions, users,
     },
     social::{
+        conversations::services::{
+            ConversationAccess, ConversationResponse, meeting_chat, user_conversation,
+        },
         events::services::SocialResource,
         groups::services::{GroupAccessPolicy, hash_group_password},
         notifications::services::create_notification,
@@ -70,6 +74,34 @@ pub(super) async fn create_meeting_room(
     access_response(&mut conn, &room_id, Some(user_id))
         .await
         .map(Json)
+}
+
+// POST /social/meeting-rooms/{room_id}/chat
+/// The meeting chat of the room the user is in, created on first use. Its messages go through the
+/// conversation routes.
+pub(super) async fn open_meeting_chat(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(room_id): Path<String>,
+) -> ApiResult<Json<ConversationResponse>> {
+    let user_id = user.id();
+    validate_room_id(&room_id)?;
+    // The user's join reaches meeting history a moment after it happens.
+    state.meeting_recorder.settled().await;
+    let mut conn = state.pool.get().await?;
+    let is_call_room = diesel::select(diesel::dsl::exists(
+        call_sessions::table.filter(call_sessions::sfu_room_id.eq(&room_id)),
+    ))
+    .get_result::<bool>(&mut conn)
+    .await?;
+    if is_call_room {
+        return Err(ApiError::not_found(
+            "A call uses the chat of its conversation",
+        ));
+    }
+    authorize_meeting_chat(&mut conn, &room_id, user_id, ConversationAccess::Write).await?;
+    let chat = meeting_chat(&mut conn, &room_id, user_id).await?;
+    Ok(Json(user_conversation(&mut conn, chat.id, user_id).await?))
 }
 
 // GET /social/meeting-rooms/{room_id}

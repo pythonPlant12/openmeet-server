@@ -14,8 +14,9 @@ use super::{
         DirectMessageRequestResponse, OpenDirectConversationResponse, RespondToDirectMessageRequest,
     },
     services::{
-        ConversationKind, ConversationResponse, authorize_conversation_access,
-        conversation_response, mark_read, unpin, user_conversations,
+        ConversationKind, ConversationResponse, authorize_conversation_read,
+        authorize_listed_conversation, conversation_response, mark_read, unpin, user_conversation,
+        user_conversations,
     },
 };
 use crate::{
@@ -39,6 +40,19 @@ pub(super) async fn list_conversations(
 ) -> ApiResult<Json<Vec<ConversationResponse>>> {
     let mut conn = state.pool.get().await?;
     Ok(Json(user_conversations(&mut conn, user.id()).await?))
+}
+
+// GET /social/conversations/{id}
+/// One conversation with the user's unread count, also a meeting chat, which the list never shows.
+pub(super) async fn get_conversation(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(conversation_id): Path<Uuid>,
+) -> ApiResult<Json<ConversationResponse>> {
+    let mut conn = state.pool.get().await?;
+    Ok(Json(
+        user_conversation(&mut conn, conversation_id, user.id()).await?,
+    ))
 }
 
 // DELETE /social/conversations/{id}
@@ -291,7 +305,7 @@ pub(super) async fn mark_conversation_read(
 ) -> ApiResult<StatusCode> {
     let user_id = user.id();
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_conversation_read(&mut conn, conversation_id, user_id).await?;
     let latest_sequence: Option<i64> = conversation_messages::table
         .filter(conversation_messages::conversation_id.eq(conversation_id))
         .select(diesel::dsl::max(conversation_messages::sequence))
@@ -321,7 +335,7 @@ pub(super) async fn mark_conversation_unread(
 ) -> ApiResult<StatusCode> {
     let user_id = user.id();
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_listed_conversation(&mut conn, conversation_id, user_id).await?;
     sql_query(
         "INSERT INTO conversation_read_states (conversation_id, user_id, marked_unread)
          VALUES ($1, $2, TRUE)
@@ -348,7 +362,7 @@ pub(super) async fn pin_conversation(
 ) -> ApiResult<StatusCode> {
     let user_id = user.id();
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_listed_conversation(&mut conn, conversation_id, user_id).await?;
     conn.transaction(async move |conn| -> ApiResult<()> {
         // Locking the user's row makes concurrent pins by the same user wait, so together they cannot pass
         // the limit.

@@ -4,8 +4,9 @@ use uuid::Uuid;
 
 use crate::schema::{conversation_members, conversations, direct_message_requests};
 
-/// A direct conversation between two users or a group. A direct conversation names its two users in the
-/// pair columns and has no member rows; a group has a title, an access policy, a code, and member rows.
+/// A direct conversation between two users, a group, or a meeting chat. A direct conversation names its two
+/// users in the pair columns and has no member rows; a group has a title, an access policy, a code, and
+/// member rows; a meeting chat names its meeting room and has no member rows.
 #[derive(Debug, Queryable, Selectable)]
 #[diesel(table_name = conversations)]
 #[diesel(check_for_backend(diesel::pg::Pg))]
@@ -23,6 +24,8 @@ pub(crate) struct Conversation {
     pub(crate) avatar_key: Option<String>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
+    /// The room ID of a meeting chat's meeting; `None` for other kinds.
+    pub(crate) meeting_room_id: Option<String>,
 }
 
 #[derive(Debug, Insertable)]
