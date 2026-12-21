@@ -22,7 +22,7 @@ use crate::{
     common::{ApiError, ApiResult},
     schema::{conversation_message_attachments as attachments, conversation_messages as messages},
     social::{
-        conversations::services::authorize_conversation_access,
+        conversations::services::authorize_conversation_read,
         messages::{
             models::ConversationMessageAttachment,
             services::{MessageAttachmentResponse, VoiceMessageDetails, attachment_url},
@@ -80,7 +80,7 @@ pub(super) async fn list_shared_media(
 ) -> ApiResult<Json<SharedMediaPage>> {
     let limit = validate_page(&query)?;
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user.id()).await?;
+    authorize_conversation_read(&mut conn, conversation_id, user.id()).await?;
 
     let before = query.before.unwrap_or(i64::MAX);
     let page = match attachment_condition(query.kind) {
@@ -226,7 +226,7 @@ pub(super) async fn shared_media_counts(
     Path(conversation_id): Path<Uuid>,
 ) -> ApiResult<Json<SharedMediaCounts>> {
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user.id()).await?;
+    authorize_conversation_read(&mut conn, conversation_id, user.id()).await?;
 
     let mut counts = HashMap::new();
     for kind in [

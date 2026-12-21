@@ -1,10 +1,28 @@
-//! Meeting history writes that other features call.
+//! Meeting history queries and writes that other features call.
 
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
-use crate::schema::{call_read_states, meeting_participants};
+use crate::schema::{call_read_states, meeting_participants, meeting_sessions};
+
+/// The signed-in users connected to the room's live session now, each once. Empty when the room is not
+/// live. The recorder writes joins and leaves a moment after they happen; see `MeetingRecorder::settled`.
+pub(crate) async fn connected_users(
+    conn: &mut AsyncPgConnection,
+    room_id: &str,
+) -> QueryResult<Vec<Uuid>> {
+    meeting_participants::table
+        .inner_join(meeting_sessions::table)
+        .filter(meeting_sessions::sfu_room_id.eq(room_id))
+        .filter(meeting_sessions::ended_at.is_null())
+        .filter(meeting_participants::left_at.is_null())
+        .filter(meeting_participants::user_id.is_not_null())
+        .select(meeting_participants::user_id.assume_not_null())
+        .distinct()
+        .load(conn)
+        .await
+}
 
 /// Removes the user from meeting history, for account deletion: their missed-call read states go, and
 /// their connections stay as guests under their display name, so other people keep the meeting. The

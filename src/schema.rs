@@ -187,6 +187,8 @@ diesel::table! {
         avatar_key -> Nullable<Varchar>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        #[max_length = 128]
+        meeting_room_id -> Nullable<Varchar>,
     }
 }
 

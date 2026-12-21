@@ -29,7 +29,9 @@ use crate::{
     common::{ApiError, ApiResult},
     schema::{conversation_message_attachments, conversation_messages},
     social::{
-        conversations::services::{authorize_conversation_access, bump_for_new_message},
+        conversations::services::{
+            authorize_conversation_access, authorize_conversation_read, bump_for_new_message,
+        },
         events::services::SocialResource,
     },
     storage::ObjectStorage,
@@ -182,7 +184,7 @@ pub(super) async fn get_message_attachment(
     Path((conversation_id, attachment_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Response> {
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user.id()).await?;
+    authorize_conversation_read(&mut conn, conversation_id, user.id()).await?;
 
     let attachment = conversation_message_attachments::table
         .inner_join(conversation_messages::table.on(

@@ -1,6 +1,7 @@
 //! What other features use from conversations: the conversation JSON, which groups and group invitations
 //! answer with too, group avatar URLs, the access check for a conversation's messages and media, read
-//! progress, and every write that groups, messages, and account deletion make to the conversation tables.
+//! progress, meeting chats, and every write that groups, messages, meetings, and account deletion make to
+//! the conversation tables.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,17 +21,22 @@ use super::models::{Conversation, ConversationMember, NewConversation, NewConver
 use crate::{
     auth::models::DELETED_USER_ID,
     common::{ApiError, ApiResult},
-    rooms::calls::services::{LiveCallResponse, live_calls_for_conversations},
+    rooms::{
+        calls::services::{LiveCallResponse, live_calls_for_conversations},
+        meetings::services::authorize_meeting_chat,
+    },
     schema::{conversation_hidden_states, conversation_members, conversation_pins, conversations},
     social::groups::services::GroupAccessPolicy,
 };
 
-/// A conversation is a group or a direct conversation, stored in `conversations.kind`.
+/// A conversation is a group, a direct conversation, or a meeting chat, stored in `conversations.kind`. A
+/// meeting chat belongs to one meeting room and never appears in the conversations list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ConversationKind {
     Group,
     Direct,
+    Meeting,
 }
 
 impl ConversationKind {
@@ -38,6 +44,7 @@ impl ConversationKind {
         match value {
             "group" => Some(Self::Group),
             "direct" => Some(Self::Direct),
+            "meeting" => Some(Self::Meeting),
             _ => None,
         }
     }
@@ -92,7 +99,7 @@ pub(crate) fn conversation_response(
         None => None,
     };
     let other_user_id = match kind {
-        ConversationKind::Group => None,
+        ConversationKind::Group | ConversationKind::Meeting => None,
         ConversationKind::Direct => match (
             conversation.direct_user_low_id,
             conversation.direct_user_high_id,
@@ -192,6 +199,49 @@ pub(crate) async fn user_conversations(
             )
         })
         .collect::<ApiResult<Vec<_>>>()?;
+    fill_user_state(conn, user_id, &mut response).await?;
+    // `None` orders before `Some`, so descending puts pinned conversations first.
+    response.sort_by(|left, right| {
+        right
+            .pinned_at
+            .cmp(&left.pinned_at)
+            .then(right.updated_at.cmp(&left.updated_at))
+    });
+    Ok(response)
+}
+
+/// One conversation as [`user_conversations`] shows it, also a meeting chat, which is never listed. Fails
+/// with 404 for an unknown conversation and 403 when the user may not read it.
+pub(crate) async fn user_conversation(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<ConversationResponse> {
+    authorize_conversation_read(conn, conversation_id, user_id).await?;
+    let conversation: Conversation = conversations::table
+        .find(conversation_id)
+        .select(Conversation::as_select())
+        .first(conn)
+        .await?;
+    let role = conversation_members::table
+        .filter(conversation_members::conversation_id.eq(conversation_id))
+        .filter(conversation_members::user_id.eq(user_id))
+        .select(conversation_members::role)
+        .first::<String>(conn)
+        .await
+        .optional()?;
+    let mut response = [conversation_response(&conversation, user_id, role)?];
+    fill_user_state(conn, user_id, &mut response).await?;
+    let [response] = response;
+    Ok(response)
+}
+
+/// Fills in the user's message counts, pins, and the live calls of the conversations.
+async fn fill_user_state(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    response: &mut [ConversationResponse],
+) -> ApiResult<()> {
     let conversation_ids = response
         .iter()
         .map(|conversation| conversation.id)
@@ -208,7 +258,7 @@ pub(crate) async fn user_conversations(
         .await?
         .into_iter()
         .collect();
-    for conversation in &mut response {
+    for conversation in response.iter_mut() {
         let counts = message_counts.get(&conversation.id);
         conversation.message_count = counts.map(|counts| counts.message_count).unwrap_or(0);
         conversation.unread_count = counts.map(|counts| counts.unread_count).unwrap_or(0);
@@ -216,14 +266,7 @@ pub(crate) async fn user_conversations(
         conversation.live_call = live_calls.remove(&conversation.id);
         conversation.pinned_at = pins.get(&conversation.id).copied();
     }
-    // `None` orders before `Some`, so descending puts pinned conversations first.
-    response.sort_by(|left, right| {
-        right
-            .pinned_at
-            .cmp(&left.pinned_at)
-            .then(right.updated_at.cmp(&left.updated_at))
-    });
-    Ok(response)
+    Ok(())
 }
 
 #[derive(QueryableByName)]
@@ -272,13 +315,57 @@ async fn message_counts_for_conversations(
         .collect())
 }
 
-/// Checks that the user may read and write the conversation: a member of a group, or one of the two users
-/// of a direct conversation. Fails with 404 for an unknown conversation and 403 otherwise.
+/// What a person wants to do in a conversation. Groups and direct conversations allow both to the same
+/// people; a meeting chat decides each separately (see `authorize_meeting_chat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConversationAccess {
+    /// Reading messages, attachments, and shared media, and marking them read.
+    Read,
+    /// Everything else: sending, reacting, uploading, and the user's own list settings.
+    Write,
+}
+
+/// Checks that the user may read and write the conversation: a member of a group, one of the two users of
+/// a direct conversation, or someone the meeting chat rules allow. Returns the conversation's kind. Fails
+/// with 404 for an unknown conversation and 403 otherwise.
 pub(crate) async fn authorize_conversation_access(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
     user_id: Uuid,
+) -> ApiResult<ConversationKind> {
+    authorize_conversation(conn, conversation_id, user_id, ConversationAccess::Write).await
+}
+
+/// Like [`authorize_conversation_access`], for reading only.
+pub(crate) async fn authorize_conversation_read(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<ConversationKind> {
+    authorize_conversation(conn, conversation_id, user_id, ConversationAccess::Read).await
+}
+
+/// Like [`authorize_conversation_access`], for the user's own settings of a conversation in their list, such
+/// as pins and segments. A meeting chat is never in the list, so it fails with 400.
+pub(crate) async fn authorize_listed_conversation(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
 ) -> ApiResult<()> {
+    match authorize_conversation_access(conn, conversation_id, user_id).await? {
+        ConversationKind::Meeting => Err(ApiError::bad_request(
+            "A meeting chat is not in the conversations list",
+        )),
+        ConversationKind::Group | ConversationKind::Direct => Ok(()),
+    }
+}
+
+async fn authorize_conversation(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+    access: ConversationAccess,
+) -> ApiResult<ConversationKind> {
     let conversation: Conversation = conversations::table
         .find(conversation_id)
         .select(Conversation::as_select())
@@ -297,7 +384,7 @@ pub(crate) async fn authorize_conversation_access(
                 .optional()?
                 .is_some();
             if is_member {
-                Ok(())
+                Ok(ConversationKind::Group)
             } else {
                 Err(ApiError::forbidden("Conversation access denied"))
             }
@@ -306,11 +393,44 @@ pub(crate) async fn authorize_conversation_access(
             if conversation.direct_user_low_id == Some(user_id)
                 || conversation.direct_user_high_id == Some(user_id) =>
         {
-            Ok(())
+            Ok(ConversationKind::Direct)
         }
         Some(ConversationKind::Direct) => Err(ApiError::forbidden("Conversation access denied")),
+        Some(ConversationKind::Meeting) => {
+            let room_id = conversation
+                .meeting_room_id
+                .as_deref()
+                .ok_or_else(|| ApiError::internal("meeting chat without a room"))?;
+            authorize_meeting_chat(conn, room_id, user_id, access).await?;
+            Ok(ConversationKind::Meeting)
+        }
         None => Err(ApiError::internal("invalid conversation kind")),
     }
+}
+
+/// The meeting chat of the room, created by `creator_id` if the room has none yet. Every session of the room
+/// reuses it. The caller has authorized the user with `authorize_meeting_chat` and checked that the room is
+/// a meeting, not a call.
+pub(crate) async fn meeting_chat(
+    conn: &mut AsyncPgConnection,
+    room_id: &str,
+    creator_id: Uuid,
+) -> QueryResult<Conversation> {
+    diesel::insert_into(conversations::table)
+        .values((
+            conversations::kind.eq("meeting"),
+            conversations::creator_id.eq(creator_id),
+            conversations::meeting_room_id.eq(room_id),
+        ))
+        .on_conflict(conversations::meeting_room_id)
+        .do_nothing()
+        .execute(conn)
+        .await?;
+    conversations::table
+        .filter(conversations::meeting_room_id.eq(room_id))
+        .select(Conversation::as_select())
+        .first(conn)
+        .await
 }
 
 /// Advances the user's read progress to `latest_sequence` and clears their unread flag. Read progress

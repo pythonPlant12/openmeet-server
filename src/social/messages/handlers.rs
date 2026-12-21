@@ -32,6 +32,7 @@ use crate::{
         permissions::services::{Permission, require_permission},
     },
     common::{ApiError, ApiResult},
+    rooms::meetings::services::meeting_chat_recipients,
     schema::{
         conversation_members, conversation_message_attachments, conversation_messages,
         conversation_read_states, conversations, message_reactions, users,
@@ -40,8 +41,8 @@ use crate::{
         conversations::{
             models::Conversation,
             services::{
-                ConversationKind, authorize_conversation_access, bump_for_new_message,
-                group_avatar_url, mark_read,
+                ConversationKind, authorize_conversation_access, authorize_conversation_read,
+                bump_for_new_message, group_avatar_url, mark_read,
             },
         },
         events::services::{SocialAlert, SocialResource},
@@ -156,7 +157,7 @@ pub(super) async fn list_messages(
     let is_latest_page = query.before.is_none();
     let (before, limit) = validate_message_page(query)?;
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_conversation_read(&mut conn, conversation_id, user_id).await?;
 
     // Capture this before reading the latest page advances the read state. The client needs the
     // exact boundary even when the unread range spans more than one history page.
@@ -419,7 +420,8 @@ async fn reaction_summaries(
 }
 
 /// Alerts the other participants about a new message. Runs after the commit, so a failure here
-/// never fails the send.
+/// never fails the send. A meeting chat alerts nobody: its readers are in the room, where the chat button
+/// counts new messages.
 pub(super) async fn alert_new_message(
     state: &AppState,
     conn: &mut AsyncPgConnection,
@@ -435,6 +437,11 @@ pub(super) async fn alert_new_message(
             tracing::warn!(%error, conversation_id = %message.conversation_id, "Failed to load conversation for alert");
         })
         .ok();
+    if conversation.as_ref().is_some_and(|conversation| {
+        ConversationKind::of(conversation) == Some(ConversationKind::Meeting)
+    }) {
+        return;
+    }
     let avatar_url = match &conversation {
         Some(conversation)
             if ConversationKind::of(conversation) == Some(ConversationKind::Group) =>
@@ -481,7 +488,8 @@ async fn sender_avatar_url(conn: &mut AsyncPgConnection, sender_id: Uuid) -> Opt
         .map(|key| user_avatar_url(sender_id, &key))
 }
 
-/// Everyone in the conversation: the two users of a direct conversation, or a group's members.
+/// Everyone in the conversation: the two users of a direct conversation, a group's members, or the people
+/// in a meeting chat's room.
 pub(super) async fn conversation_participants(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
@@ -492,6 +500,9 @@ pub(super) async fn conversation_participants(
         .first(conn)
         .await?;
 
+    if let Some(room_id) = conversation.meeting_room_id.as_deref() {
+        return meeting_chat_recipients(conn, room_id).await;
+    }
     if ConversationKind::of(&conversation) == Some(ConversationKind::Direct) {
         return Ok([
             conversation.direct_user_low_id,
