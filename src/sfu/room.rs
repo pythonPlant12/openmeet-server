@@ -504,6 +504,30 @@ impl Room {
         }
     }
 
+    /// Undoes a forwarding subscription made after its publisher or receiver left the room, whose cleanup may
+    /// already have run: frees the track ID so a rejoin with the same tracks is forwarded again, and removes the
+    /// sender. Returns whether the caller must retire the sender, which is false when the room already took it.
+    pub async fn withdraw_subscription(
+        forwarded_tracks: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
+        forwarded_senders: &ForwardedSenders,
+        receiver_id: &str,
+        track_id: &str,
+        sender: &Arc<RTCRtpSender>,
+    ) -> bool {
+        Self::release_forwarded_track(forwarded_tracks, receiver_id, track_id).await;
+        let mut senders = forwarded_senders.write().await;
+        let Some(entries) = senders.get_mut(receiver_id) else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|(_, recorded)| !Arc::ptr_eq(recorded, sender));
+        let removed = entries.len() != before;
+        if entries.is_empty() {
+            senders.remove(receiver_id);
+        }
+        removed
+    }
+
     /// Check if room is empty
     pub fn is_empty(&self) -> bool {
         self.participants.is_empty()
@@ -864,6 +888,10 @@ impl Room {
 
         TrackForwarding {
             sender_id: sender_id.to_string(),
+            publisher_shutdown_rx: self
+                .participants
+                .get(sender_id)
+                .map(ParticipantConnection::get_shutdown_receiver),
             track,
             sender_peer_connection,
             packet_tx,
@@ -1243,6 +1271,8 @@ impl ForwardingReceiver {
 /// returns it so the caller can release the room lock before these WebRTC calls run.
 pub struct TrackForwarding {
     sender_id: String,
+    /// Fires when the publisher leaves; `None` when it had already left.
+    publisher_shutdown_rx: Option<tokio::sync::watch::Receiver<()>>,
     track: Arc<TrackRemote>,
     sender_peer_connection: Arc<RTCPeerConnection>,
     packet_tx: broadcast::Sender<LayerPacket>,
@@ -1254,6 +1284,16 @@ pub struct TrackForwarding {
 }
 
 impl TrackForwarding {
+    /// Whether the publisher or this receiver left the room; the room then clears their forwarding state, so
+    /// this run must not add to it.
+    fn either_left(&self, receiver: &ForwardingReceiver) -> bool {
+        receiver.has_left()
+            || self
+                .publisher_shutdown_rx
+                .as_ref()
+                .is_none_or(|shutdown_rx| shutdown_rx.has_changed().is_err())
+    }
+
     /// Adds the track to each receiver's peer connection, renegotiates, and starts one writer per receiver.
     /// A receiver that left meanwhile has a closed peer connection and a fired shutdown signal, so its add or
     /// writer fails and stops.
@@ -1272,8 +1312,8 @@ impl TrackForwarding {
         for receiver in &self.receivers {
             let participant_id = &receiver.participant_id;
             let peer_conn = &receiver.peer_conn;
-            // The room drops a departed receiver's shutdown sender; its bookkeeping is already cleared.
-            if receiver.has_left() {
+            // The room drops a departed participant's shutdown sender; its bookkeeping is already cleared.
+            if self.either_left(receiver) {
                 continue;
             }
             if !Room::reserve_forwarded_track(
@@ -1323,9 +1363,6 @@ impl TrackForwarding {
                                 participant_id
                             );
 
-                            if receiver.has_left() {
-                                continue;
-                            }
                             Room::record_forwarded_sender(
                                 &self.forwarded_senders,
                                 participant_id,
@@ -1333,6 +1370,26 @@ impl TrackForwarding {
                                 Arc::clone(&rtp_sender),
                             )
                             .await;
+                            // Recorded first, so either the room's cleanup or this check sees the sender.
+                            if self.either_left(receiver) {
+                                let must_retire = Room::withdraw_subscription(
+                                    &self.forwarded_tracks,
+                                    &self.forwarded_senders,
+                                    participant_id,
+                                    &original_track_id,
+                                    &rtp_sender,
+                                )
+                                .await;
+                                if must_retire && !receiver.has_left() {
+                                    tokio::spawn(Room::retire_forwarded_senders(
+                                        Arc::clone(peer_conn),
+                                        receiver.signaling.clone(),
+                                        participant_id.clone(),
+                                        vec![rtp_sender],
+                                    ));
+                                }
+                                continue;
+                            }
                             subscriptions.push((
                                 participant_id.clone(),
                                 local_track,
@@ -1505,6 +1562,93 @@ mod tests {
     use super::*;
     use crate::sfu::participant::Participant;
     use tokio::sync::mpsc;
+
+    /// A real RTP sender, as a receiver's peer connection creates for a forwarded track.
+    async fn forwarded_sender() -> (Arc<RTCPeerConnection>, Arc<RTCRtpSender>) {
+        let mut media_engine = webrtc::api::media_engine::MediaEngine::default();
+        media_engine.register_default_codecs().unwrap();
+        let api = webrtc::api::APIBuilder::new()
+            .with_media_engine(media_engine)
+            .build();
+        let pc = Arc::new(api.new_peer_connection(Default::default()).await.unwrap());
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability {
+                mime_type: "video/VP8".to_string(),
+                ..Default::default()
+            },
+            "camera".to_string(),
+            "stream".to_string(),
+        ));
+        let sender = pc
+            .add_track(track as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .unwrap();
+        (pc, sender)
+    }
+
+    fn room_with(ids: &[&str]) -> Room {
+        let mut room = Room::new("room-1".to_string());
+        for id in ids {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            room.participants.insert(
+                id.to_string(),
+                ParticipantConnection::new(Participant::new(id.to_string(), id.to_string()), tx),
+            );
+        }
+        room
+    }
+
+    #[tokio::test]
+    async fn a_subscription_made_after_its_publisher_left_is_withdrawn_for_retirement() {
+        let room = room_with(&["bob"]);
+        let (_pc, sender) = forwarded_sender().await;
+        // The publisher already left: its tracks are gone from the room, but forwarding to bob was still running.
+        Room::reserve_forwarded_track(&room.forwarded_tracks, "bob", "camera").await;
+        Room::record_forwarded_sender(&room.forwarded_senders, "bob", "alice", Arc::clone(&sender))
+            .await;
+
+        let must_retire = Room::withdraw_subscription(
+            &room.forwarded_tracks,
+            &room.forwarded_senders,
+            "bob",
+            "camera",
+            &sender,
+        )
+        .await;
+
+        assert!(must_retire);
+        // A rejoin with the same track IDs is forwarded to bob again.
+        assert!(Room::reserve_forwarded_track(&room.forwarded_tracks, "bob", "camera").await);
+        assert!(
+            room.forwarded_senders
+                .read()
+                .await
+                .get("bob")
+                .is_none_or(Vec::is_empty)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_subscription_the_room_already_retired_is_not_retired_twice() {
+        let mut room = room_with(&["alice", "bob"]);
+        let (_pc, sender) = forwarded_sender().await;
+        Room::reserve_forwarded_track(&room.forwarded_tracks, "bob", "camera").await;
+        Room::record_forwarded_sender(&room.forwarded_senders, "bob", "alice", Arc::clone(&sender))
+            .await;
+        room.remove_participant("alice").await;
+
+        let must_retire = Room::withdraw_subscription(
+            &room.forwarded_tracks,
+            &room.forwarded_senders,
+            "bob",
+            "camera",
+            &sender,
+        )
+        .await;
+
+        assert!(!must_retire);
+        assert!(Room::reserve_forwarded_track(&room.forwarded_tracks, "bob", "camera").await);
+    }
 
     #[test]
     fn chat_history_keeps_latest_messages_in_order() {
