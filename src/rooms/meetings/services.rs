@@ -20,7 +20,7 @@ use super::models::MeetingRoom;
 use crate::{
     common::{ApiError, ApiResult},
     db::DbPool,
-    rooms::history::services::connected_users,
+    rooms::history::services::{connected_users, has_joined},
     schema::{meeting_room_invitations, meeting_rooms},
     social::{
         conversations::services::ConversationAccess,
@@ -85,7 +85,8 @@ pub(crate) async fn admit_to_meeting_room(
 
 /// The one place that decides who may use a meeting chat: every check of a meeting chat conversation,
 /// its messages, attachments, and read state comes here. Signed-in people may read and write while they are
-/// connected to the room's live session. Fails with 403 otherwise.
+/// connected to the room's live session. People who joined the room at least once may read it afterwards, so
+/// meeting history can show it, but only people in the room may write. Fails with 403 otherwise.
 pub(crate) async fn authorize_meeting_chat(
     conn: &mut AsyncPgConnection,
     room_id: &str,
@@ -93,7 +94,8 @@ pub(crate) async fn authorize_meeting_chat(
     access: ConversationAccess,
 ) -> ApiResult<()> {
     let is_connected = connected_users(conn, room_id).await?.contains(&user_id);
-    if meeting_chat_allows(access, is_connected) {
+    let has_joined = is_connected || has_joined(conn, room_id, user_id).await?;
+    if meeting_chat_allows(access, is_connected, has_joined) {
         Ok(())
     } else {
         Err(ApiError::forbidden("Join the meeting to use its chat"))
@@ -108,9 +110,10 @@ pub(crate) async fn meeting_chat_recipients(
     connected_users(conn, room_id).await
 }
 
-fn meeting_chat_allows(access: ConversationAccess, is_connected: bool) -> bool {
+fn meeting_chat_allows(access: ConversationAccess, is_connected: bool, has_joined: bool) -> bool {
     match access {
-        ConversationAccess::Read | ConversationAccess::Write => is_connected,
+        ConversationAccess::Read => is_connected || has_joined,
+        ConversationAccess::Write => is_connected,
     }
 }
 
@@ -324,10 +327,22 @@ mod tests {
     };
 
     #[test]
-    fn a_meeting_chat_is_open_only_to_people_in_the_room() {
+    fn people_in_the_room_read_and_write_the_meeting_chat() {
         for access in [ConversationAccess::Read, ConversationAccess::Write] {
-            assert!(meeting_chat_allows(access, true));
-            assert!(!meeting_chat_allows(access, false));
+            assert!(meeting_chat_allows(access, true, true));
+        }
+    }
+
+    #[test]
+    fn people_who_joined_before_only_read_the_meeting_chat() {
+        assert!(meeting_chat_allows(ConversationAccess::Read, false, true));
+        assert!(!meeting_chat_allows(ConversationAccess::Write, false, true));
+    }
+
+    #[test]
+    fn people_who_never_joined_cannot_use_the_meeting_chat() {
+        for access in [ConversationAccess::Read, ConversationAccess::Write] {
+            assert!(!meeting_chat_allows(access, false, false));
         }
     }
 
