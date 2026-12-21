@@ -24,6 +24,22 @@ pub(crate) async fn connected_users(
         .await
 }
 
+/// Whether the user joined any session of the room, live or ended.
+pub(crate) async fn has_joined(
+    conn: &mut AsyncPgConnection,
+    room_id: &str,
+    user_id: Uuid,
+) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        meeting_participants::table
+            .inner_join(meeting_sessions::table)
+            .filter(meeting_sessions::sfu_room_id.eq(room_id))
+            .filter(meeting_participants::user_id.eq(user_id)),
+    ))
+    .get_result(conn)
+    .await
+}
+
 /// Removes the user from meeting history, for account deletion: their missed-call read states go, and
 /// their connections stay as guests under their display name, so other people keep the meeting. The
 /// caller has authorized the deletion and runs this inside its transaction.
