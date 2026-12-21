@@ -42,7 +42,8 @@ use crate::{
             models::Conversation,
             services::{
                 ConversationKind, authorize_conversation_access, authorize_conversation_read,
-                bump_for_new_message, group_avatar_url, mark_read,
+                bump_for_new_message, conversation_receipts, group_avatar_url, mark_delivered,
+                mark_read, other_participants,
             },
         },
         events::services::{SocialAlert, SocialResource},
@@ -146,7 +147,8 @@ pub(super) async fn toggle_message_reaction(
 }
 
 // GET /social/conversations/{id}/messages
-/// A page of messages, newest first. The latest page, without `before`, also marks the conversation read.
+/// A page of messages, newest first, with how far the other participants have received and read them. The
+/// latest page, without `before`, also marks the conversation read.
 pub(super) async fn list_messages(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -206,8 +208,15 @@ pub(super) async fn list_messages(
             .first()
             .map(|(message, _)| message.sequence)
             .unwrap_or(0);
-        mark_read(&mut conn, conversation_id, user_id, latest_sequence).await?;
+        if mark_read(&mut conn, conversation_id, user_id, latest_sequence).await? {
+            // The senders' message status changes.
+            let others = other_participants(&mut conn, &[conversation_id], user_id).await?;
+            state
+                .social_events
+                .publish(others, SocialResource::Conversations);
+        }
     }
+    let receipts = conversation_receipts(&mut conn, conversation_id, user_id).await?;
 
     let sequences = messages
         .iter()
@@ -241,11 +250,14 @@ pub(super) async fn list_messages(
             .collect(),
         next_before,
         first_unread_sequence,
+        delivered_through_sequence: receipts.delivered_through_sequence,
+        read_through_sequence: receipts.read_through_sequence,
     }))
 }
 
 /// Inserts the message under the sender's current name. Returns it with the sender's nickname. The caller
-/// has authorized the sender and checked the reply target.
+/// has authorized the sender and checked the reply target. The sender's own device has the message, so their
+/// delivery progress rises to it without a report.
 pub(super) async fn insert_message(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
@@ -269,6 +281,7 @@ pub(super) async fn insert_message(
         .returning(ConversationMessage::as_returning())
         .get_result(conn)
         .await?;
+    mark_delivered(conn, conversation_id, sender_id, message.sequence).await?;
     Ok((message, sender_nickname))
 }
 

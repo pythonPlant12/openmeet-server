@@ -7,8 +7,8 @@ use super::{
     handlers::{
         get_conversation, hide_direct_conversation, list_conversations,
         list_direct_message_requests, mark_conversation_read, mark_conversation_unread,
-        open_direct_conversation, pin_conversation, respond_to_direct_message_request,
-        unpin_conversation,
+        mark_conversations_delivered, open_direct_conversation, pin_conversation,
+        respond_to_direct_message_request, unpin_conversation,
     },
     shared_media,
 };
@@ -17,6 +17,7 @@ use crate::AppState;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(list_conversations))
+        .route("/delivered", post(mark_conversations_delivered))
         .route("/direct/requests", get(list_direct_message_requests))
         .route("/direct/{user_id}", post(open_direct_conversation))
         .route(

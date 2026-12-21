@@ -162,6 +162,7 @@ diesel::table! {
         last_read_sequence -> Int8,
         updated_at -> Timestamptz,
         marked_unread -> Bool,
+        last_delivered_sequence -> Int8,
     }
 }
 
