@@ -1,6 +1,7 @@
 use crate::sfu::packet_buffer::RtpPacketBuffer;
 use crate::sfu::participant::ParticipantConnection;
 use crate::sfu::peer_connection::SfuPeerConnection;
+use crate::sfu::simulcast::{Layer, LayerForwarder, LayerPacket, is_keyframe};
 use crate::signaling::message::{
     ChatMessagePayload, ChatMessageReaction, ChatReplyPreview, SignalingMessage,
 };
@@ -8,7 +9,7 @@ use metrics::counter;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, RwLock as StdRwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use sysinfo::{Pid, System};
 use tokio::sync::broadcast;
@@ -19,7 +20,6 @@ use uuid::Uuid;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
-use webrtc::rtp::packet::Packet as RtpPacket;
 use webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver;
 use webrtc::rtp_transceiver::rtp_sender::RTCRtpSender;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
@@ -53,13 +53,25 @@ fn log_memory_usage(context: &str) {
     }
 }
 
+/// One simulcast layer the SFU receives for a published track.
+pub struct SimulcastLayer {
+    pub layer: Layer,
+    /// RTP stream ID the sender gave the layer; empty when the track is not simulcast.
+    pub rid: String,
+    pub ssrc: u32,
+}
+
 /// Information about a track from a sender, including the peer connection for PLI forwarding
 pub struct SenderTrackInfo {
+    /// The first layer that arrived. Every layer shares its track ID, stream ID, kind, and codec.
     pub track: Arc<TrackRemote>,
     pub sender_peer_connection: Arc<RTCPeerConnection>,
+    /// SSRC of the first layer that arrived.
     pub sender_ssrc: u32,
-    /// Broadcast sender for this track - new participants subscribe to this
-    pub packet_broadcaster: broadcast::Sender<RtpPacket>,
+    /// Every layer received so far. A video without simulcast, and audio, have one.
+    pub layers: Vec<SimulcastLayer>,
+    /// Broadcast sender for this track's packets from all layers - new participants subscribe to this
+    pub packet_broadcaster: broadcast::Sender<LayerPacket>,
 }
 
 impl Drop for SenderTrackInfo {
@@ -674,20 +686,48 @@ impl Room {
         let track_kind = track.kind();
         let track_id = track.stream_id();
         let sender_ssrc = track.ssrc();
+        let layer = SimulcastLayer {
+            layer: Layer::from_rid(track.rid()),
+            rid: track.rid().to_string(),
+            ssrc: sender_ssrc,
+        };
 
         info!(
-            "Room {}: Participant {} sent {} track (stream_id: {}, ssrc: {})",
-            self.id, participant_id, track_kind, track_id, sender_ssrc
+            "Room {}: Participant {} sent {} track (stream_id: {}, ssrc: {}, rid: {:?})",
+            self.id, participant_id, track_kind, track_id, sender_ssrc, layer.rid
         );
 
-        // Create broadcast channel for this track - ONE reader broadcasts to ALL receivers
-        let (packet_tx, _) = broadcast::channel::<RtpPacket>(RTP_BROADCAST_CAPACITY);
+        // Later simulcast layers of a track join its broadcast; receivers already have the track, so
+        // nothing is negotiated again.
+        if let Some(existing) = self
+            .participant_tracks
+            .get_mut(participant_id)
+            .and_then(|tracks| {
+                tracks
+                    .iter_mut()
+                    .find(|info| info.track.id() == track.id() && info.track.kind() == track_kind)
+            })
+        {
+            Self::spawn_layer_reader(
+                track,
+                layer.layer,
+                existing.packet_broadcaster.clone(),
+                participant_id.to_string(),
+            );
+            existing.layers.push(layer);
+            return;
+        }
+
+        // Create broadcast channel for this track - ONE reader per layer broadcasts to ALL receivers
+        let (packet_tx, _) = broadcast::channel::<LayerPacket>(RTP_BROADCAST_CAPACITY);
 
         // Store the track info including broadcaster for late joiners
+        let first_layer = layer.layer;
         let track_info = SenderTrackInfo {
             track: Arc::clone(&track),
             sender_peer_connection: Arc::clone(&sender_peer_connection),
             sender_ssrc,
+            layers: vec![layer],
             packet_broadcaster: packet_tx.clone(),
         };
 
@@ -697,8 +737,87 @@ impl Room {
             .push(track_info);
 
         // Forward track to all other participants (passing the broadcaster)
-        self.forward_track_to_others(participant_id, track, sender_peer_connection, packet_tx)
-            .await;
+        self.forward_track_to_others(
+            participant_id,
+            track,
+            first_layer,
+            sender_peer_connection,
+            packet_tx,
+        )
+        .await;
+    }
+
+    /// Reads one layer of a published track and broadcasts its packets to every receiver's writer. The
+    /// sender's MID and RID header extensions are removed: a receiver's m-section has its own MID, and a stale
+    /// RID would make the browser look for a simulcast stream it does not receive.
+    fn spawn_layer_reader(
+        track: Arc<TrackRemote>,
+        layer: Layer,
+        packet_tx: broadcast::Sender<LayerPacket>,
+        from_id: String,
+    ) {
+        let track_kind = track.kind();
+        let is_video = track_kind == webrtc::rtp_transceiver::rtp_codec::RTPCodecType::Video;
+        let mime_type = track.codec().capability.mime_type;
+        let ssrc = track.ssrc();
+        let sender_extension_ids: Vec<u8> = track
+            .params()
+            .header_extensions
+            .iter()
+            .filter(|extension| {
+                extension.uri == webrtc::sdp::extmap::SDES_MID_URI
+                    || extension.uri == webrtc::sdp::extmap::SDES_RTP_STREAM_ID_URI
+                    || extension.uri == webrtc::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI
+            })
+            .filter_map(|extension| u8::try_from(extension.id).ok())
+            .collect();
+
+        tokio::spawn(async move {
+            let mut packet_count = 0u64;
+
+            loop {
+                match track.read_rtp().await {
+                    Ok((mut rtp_packet, _)) => {
+                        packet_count += 1;
+
+                        if packet_count % 500 == 0 {
+                            info!(
+                                "Read {} {} packets FROM {} ({:?})",
+                                packet_count, track_kind, from_id, layer
+                            );
+                        }
+
+                        for id in &sender_extension_ids {
+                            let _ = rtp_packet.header.del_extension(*id);
+                        }
+                        let keyframe = !is_video || is_keyframe(&mime_type, &rtp_packet.payload);
+
+                        // Broadcast to all receivers (including future late joiners)
+                        // With broadcast channel, this will succeed even with 0 receivers
+                        let _ = packet_tx.send(LayerPacket {
+                            layer,
+                            ssrc,
+                            keyframe,
+                            packet: rtp_packet,
+                        });
+                    }
+                    Err(_) => {
+                        if packet_count == 0 {
+                            warn!(
+                                "✗ No packets for {} FROM {} ({:?})",
+                                track_kind, from_id, layer
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+
+            info!(
+                "Reader task ended: {} {} packets FROM {} ({:?})",
+                packet_count, track_kind, from_id, layer
+            );
+        });
     }
 
     /// Forward a track from one participant to all others in the room
@@ -707,8 +826,9 @@ impl Room {
         &self,
         sender_id: &str,
         track: Arc<TrackRemote>,
+        layer: Layer,
         sender_peer_connection: Arc<RTCPeerConnection>,
-        packet_tx: broadcast::Sender<RtpPacket>,
+        packet_tx: broadcast::Sender<LayerPacket>,
     ) {
         let track_kind = track.kind();
         let stream_id = track.stream_id();
@@ -907,149 +1027,24 @@ impl Room {
 
         // ALWAYS spawn the reader task - even if there are no receivers yet
         // Late joiners will subscribe to the broadcast channel
-        let from_id = sender_id.to_string();
-        let packet_tx_clone = packet_tx.clone();
-
-        // Reader task: reads from remote track and broadcasts to all receivers
-        tokio::spawn(async move {
-            let mut packet_count = 0u64;
-
-            loop {
-                match track.read_rtp().await {
-                    Ok((rtp_packet, _)) => {
-                        packet_count += 1;
-
-                        if packet_count % 500 == 0 {
-                            info!(
-                                "Read {} {} packets FROM {}",
-                                packet_count, track_kind, from_id
-                            );
-                        }
-
-                        // Broadcast to all receivers (including future late joiners)
-                        // send() returns Err only if there are no receivers AND channel is closed
-                        // With broadcast channel, this will succeed even with 0 receivers
-                        let _ = packet_tx_clone.send(rtp_packet);
-                    }
-                    Err(_) => {
-                        if packet_count == 0 {
-                            warn!("✗ No packets for {} FROM {}", track_kind, from_id);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            info!(
-                "Reader task ended: {} {} packets FROM {}",
-                packet_count, track_kind, from_id
-            );
-        });
+        let clock_rate = track.codec().capability.clock_rate;
+        Self::spawn_layer_reader(track, layer, packet_tx.clone(), sender_id.to_string());
 
         // Spawn writer tasks for each current receiver (late joiners use subscribe_new_participant_to_track)
-        if !receivers.is_empty() {
-            for (to_id, local_track, rtp_sender, local_ssrc, mut shutdown_rx) in receivers {
-                let mut packet_rx = packet_tx.subscribe();
-                let from_id = sender_id.to_string();
-                let sender_pc = Arc::clone(&sender_peer_connection);
-                let kind = track_kind.clone();
-
-                // Create packet buffer for this receiver
-                let packet_buffer = Arc::new(RtpPacketBuffer::new());
-                let buffer_for_rtcp = Arc::clone(&packet_buffer);
-                let local_track_for_rtcp = Arc::clone(&local_track);
-
-                // Spawn RTCP feedback handler with shutdown signal
-                let rtp_sender_clone = Arc::clone(&rtp_sender);
-                let sender_pc_clone = Arc::clone(&sender_pc);
-                let from_id_clone = from_id.clone();
-                let to_id_clone = to_id.clone();
-                let rtcp_shutdown_rx = shutdown_rx.clone();
-
-                tokio::spawn(async move {
-                    Self::handle_rtcp_feedback(
-                        rtp_sender_clone,
-                        sender_pc_clone,
-                        sender_ssrc,
-                        from_id_clone,
-                        to_id_clone,
-                        kind,
-                        local_track_for_rtcp,
-                        buffer_for_rtcp,
-                        local_ssrc,
-                        rtcp_shutdown_rx,
-                    )
-                    .await;
-                });
-
-                // Writer task: receives from broadcast and writes to local track
-                // Uses select! to also listen for receiver disconnect signal
-                tokio::spawn(async move {
-                    let mut packet_count = 0u64;
-                    let mut write_error_count = 0u64;
-                    let exit_reason: &str;
-
-                    loop {
-                        tokio::select! {
-                            // Check if the receiver has disconnected
-                            _ = shutdown_rx.changed() => {
-                                exit_reason = "receiver disconnected";
-                                break;
-                            }
-                            // Receive packet from broadcast channel
-                            result = packet_rx.recv() => {
-                                match result {
-                                    Ok(mut rtp_packet) => {
-                                        packet_count += 1;
-
-                                        if packet_count % 500 == 0 {
-                                            info!("Forwarded {} {} packets {} → {}", packet_count, kind, from_id, to_id);
-                                        }
-
-                                        // Rewrite SSRC for this receiver
-                                        rtp_packet.header.ssrc = local_ssrc;
-
-                                        // Store in buffer for NACK retransmission
-                                        packet_buffer.store(&rtp_packet).await;
-
-                                        // Write to local track
-                                        if let Err(e) = local_track.write_rtp(&rtp_packet).await {
-                                            write_error_count += 1;
-                                            // Log first error and then every 100th
-                                            if write_error_count == 1 || write_error_count % 100 == 0 {
-                                                warn!("Write error #{} {} → {}: {}", write_error_count, from_id, to_id, e);
-                                            }
-                                            // Break after 10 consecutive errors
-                                            if write_error_count >= 10 {
-                                                exit_reason = "write_rtp errors";
-                                                break;
-                                            }
-                                        } else {
-                                            // Reset error count on successful write
-                                            write_error_count = 0;
-                                        }
-                                    }
-                                    Err(broadcast::error::RecvError::Closed) => {
-                                        exit_reason = "broadcast channel closed (sender disconnected)";
-                                        break;
-                                    }
-                                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                                        counter!("sfu_rtp_forwarding_lagged_packets_total", "media_kind" => kind.to_string()).increment(n);
-                                        warn!("Receiver {} lagged {} packets from {}", to_id, n, from_id);
-                                        // Skip stale media. The receiver's NACK/PLI path requests a fresh keyframe.
-                                        packet_rx = packet_rx.resubscribe();
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    info!(
-                        "Writer task ended: {} {} packets {} → {} [reason: {}]",
-                        packet_count, kind, from_id, to_id, exit_reason
-                    );
-                });
-            }
+        for (to_id, local_track, rtp_sender, local_ssrc, shutdown_rx) in receivers {
+            Self::subscribe_new_participant_to_track(
+                local_track,
+                rtp_sender,
+                &packet_tx,
+                Arc::clone(&sender_peer_connection),
+                sender_ssrc,
+                local_ssrc,
+                clock_rate,
+                sender_id.to_string(),
+                to_id,
+                track_kind,
+                shutdown_rx,
+            );
         }
     }
 
@@ -1073,16 +1068,17 @@ impl Room {
         Ok(Arc::new(local_track))
     }
 
-    /// Subscribe a new participant to an existing track (for late joiners)
-    /// This spawns a writer task that receives from the track's broadcast channel
-    /// shutdown_rx is used to detect when the receiver (late joiner) disconnects
+    /// Subscribe a participant to a track's broadcast: spawns the writer that forwards one layer into the
+    /// participant's local track, and the RTCP handler for that forwarding path.
+    /// shutdown_rx is used to detect when the receiver disconnects
     pub fn subscribe_new_participant_to_track(
         local_track: Arc<TrackLocalStaticRTP>,
         rtp_sender: Arc<RTCRtpSender>,
-        packet_broadcaster: &broadcast::Sender<RtpPacket>,
+        packet_broadcaster: &broadcast::Sender<LayerPacket>,
         sender_peer_connection: Arc<RTCPeerConnection>,
         sender_ssrc: u32,
         local_ssrc: u32,
+        clock_rate: u32,
         from_participant: String,
         to_participant: String,
         track_kind: webrtc::rtp_transceiver::rtp_codec::RTPCodecType,
@@ -1092,6 +1088,8 @@ impl Room {
         let from_id = from_participant.clone();
         let to_id = to_participant.clone();
         let kind = track_kind;
+        // SSRC of the layer this path forwards now; the receiver's keyframe requests go to it.
+        let source_ssrc = Arc::new(AtomicU32::new(sender_ssrc));
 
         // Create packet buffer for this receiver
         let packet_buffer = Arc::new(RtpPacketBuffer::new());
@@ -1101,6 +1099,7 @@ impl Room {
         // Spawn RTCP feedback handler with shutdown signal
         let rtp_sender_clone = Arc::clone(&rtp_sender);
         let sender_pc_clone = Arc::clone(&sender_peer_connection);
+        let source_ssrc_for_rtcp = Arc::clone(&source_ssrc);
         let from_id_clone = from_id.clone();
         let to_id_clone = to_id.clone();
         let rtcp_shutdown_rx = shutdown_rx.clone();
@@ -1109,7 +1108,7 @@ impl Room {
             Self::handle_rtcp_feedback(
                 rtp_sender_clone,
                 sender_pc_clone,
-                sender_ssrc,
+                source_ssrc_for_rtcp,
                 from_id_clone,
                 to_id_clone,
                 kind,
@@ -1121,9 +1120,10 @@ impl Room {
             .await;
         });
 
-        // Writer task: receives from broadcast and writes to local track
+        // Writer task: receives every layer from the broadcast, forwards the selected one to the local track
         // Uses select! to also listen for receiver disconnect signal
         tokio::spawn(async move {
+            let mut forwarder = LayerForwarder::new(clock_rate);
             let mut packet_count = 0u64;
             let mut write_error_count = 0u64;
             let exit_reason: &str;
@@ -1138,11 +1138,28 @@ impl Room {
                     // Receive packet from broadcast channel
                     result = packet_rx.recv() => {
                         match result {
-                            Ok(mut rtp_packet) => {
+                            Ok(layer_packet) => {
+                                let forwarding = forwarder.forward(&layer_packet, std::time::Instant::now());
+                                if let Some(ssrc) = forwarding.keyframe_request {
+                                    Self::send_pli_to_sender(
+                                        &sender_peer_connection,
+                                        ssrc,
+                                        &from_id,
+                                        &to_id,
+                                        "layer-switch",
+                                    )
+                                    .await;
+                                }
+                                let Some(mut rtp_packet) = forwarding.packet else {
+                                    continue;
+                                };
+                                if let Some(ssrc) = forwarder.source_ssrc() {
+                                    source_ssrc.store(ssrc, Ordering::Relaxed);
+                                }
                                 packet_count += 1;
 
                                 if packet_count % 500 == 0 {
-                                    info!("Late joiner: forwarded {} {} packets {} → {}", packet_count, kind, from_id, to_id);
+                                    info!("Forwarded {} {} packets {} → {} ({:?})", packet_count, kind, from_id, to_id, layer_packet.layer);
                                 }
 
                                 // Rewrite SSRC for this receiver
@@ -1156,7 +1173,7 @@ impl Room {
                                     write_error_count += 1;
                                     // Log first error and then every 100th
                                     if write_error_count == 1 || write_error_count % 100 == 0 {
-                                        warn!("Late joiner write error #{} {} → {}: {}", write_error_count, from_id, to_id, e);
+                                        warn!("Write error #{} {} → {}: {}", write_error_count, from_id, to_id, e);
                                     }
                                     // Break after 10 consecutive errors
                                     if write_error_count >= 10 {
@@ -1174,7 +1191,7 @@ impl Room {
                             }
                             Err(broadcast::error::RecvError::Lagged(n)) => {
                                 counter!("sfu_rtp_forwarding_lagged_packets_total", "media_kind" => kind.to_string()).increment(n);
-                                warn!("Late joiner {} lagged {} packets from {}", to_id, n, from_id);
+                                warn!("Receiver {} lagged {} packets from {}", to_id, n, from_id);
                                 // Skip stale media. The receiver's NACK/PLI path requests a fresh keyframe.
                                 packet_rx = packet_rx.resubscribe();
                             }
@@ -1184,7 +1201,7 @@ impl Room {
             }
 
             info!(
-                "Late joiner writer ended: {} {} packets {} → {} [reason: {}]",
+                "Writer task ended: {} {} packets {} → {} [reason: {}]",
                 packet_count, kind, from_id, to_id, exit_reason
             );
         });
@@ -1217,7 +1234,7 @@ impl Room {
     async fn handle_rtcp_feedback(
         rtp_sender: Arc<RTCRtpSender>,
         sender_peer_connection: Arc<RTCPeerConnection>,
-        sender_ssrc: u32,
+        source_ssrc: Arc<AtomicU32>,
         from_participant: String,
         to_participant: String,
         track_kind: webrtc::rtp_transceiver::rtp_codec::RTPCodecType,
@@ -1260,7 +1277,7 @@ impl Room {
                                     if should_forward_pli
                                         && Self::send_pli_to_sender(
                                             &sender_peer_connection,
-                                            sender_ssrc,
+                                            source_ssrc.load(Ordering::Relaxed),
                                             &from_participant,
                                             &to_participant,
                                             "receiver-requested",
@@ -1321,7 +1338,7 @@ impl Room {
                                                 if should_send_pli
                                                     && Self::send_pli_to_sender(
                                                         &sender_peer_connection,
-                                                        sender_ssrc,
+                                                        source_ssrc.load(Ordering::Relaxed),
                                                         &from_participant,
                                                         &to_participant,
                                                         "nack-miss",

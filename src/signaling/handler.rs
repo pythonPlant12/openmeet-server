@@ -903,7 +903,7 @@ async fn handle_message(
                                                     Arc<webrtc::peer_connection::RTCPeerConnection>,
                                                     u32,
                                                     tokio::sync::broadcast::Sender<
-                                                        webrtc::rtp::packet::Packet,
+                                                        crate::sfu::simulcast::LayerPacket,
                                                     >,
                                                 )>,
                                             )> =
@@ -999,7 +999,7 @@ async fn handle_message(
                                                         Arc<RTCPeerConnection>,
                                                         u32,
                                                         tokio::sync::broadcast::Sender<
-                                                            webrtc::rtp::packet::Packet,
+                                                            crate::sfu::simulcast::LayerPacket,
                                                         >,
                                                     )> = Vec::new();
 
@@ -1265,6 +1265,10 @@ async fn handle_message(
                                                                     Arc::clone(&sender_pc),
                                                                     sender_ssrc,
                                                                     local_ssrc,
+                                                                    track_remote
+                                                                        .codec()
+                                                                        .capability
+                                                                        .clock_rate,
                                                                     from_id.clone(),
                                                                     to_id.clone(),
                                                                     track_kind,
