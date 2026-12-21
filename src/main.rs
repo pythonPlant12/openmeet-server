@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use openmeet_server::AppState;
-use openmeet_server::auth::{GoogleVerifier, JwtConfig};
+use openmeet_server::auth::{GoogleVerifier, GuestPasses, JwtConfig};
 use openmeet_server::build_router;
 use openmeet_server::db::create_pool;
 use openmeet_server::email::EmailService;
@@ -112,6 +112,7 @@ async fn main() {
         meeting_recorder,
         email,
         google,
+        guest_passes: GuestPasses::new(),
     };
 
     let app = build_router(state);

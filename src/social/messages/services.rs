@@ -1,6 +1,6 @@
 //! What other features use from messages: the attachment JSON and URL, which shared media answers with
-//! too, message excerpts, reaction validation for meeting chat, and the message writes and reads that
-//! account deletion makes.
+//! too, message excerpts, reaction validation, the sender ID of a message, and the message writes and reads
+//! that account deletion makes.
 
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
@@ -52,6 +52,12 @@ impl VoiceMessageDetails {
             waveform: waveform?,
         })
     }
+}
+
+/// The ID a message's sender is known by in responses: their account, or, for a guest's message in a meeting
+/// chat, the guest's in-room ID. Every stored message has one of the two.
+pub(crate) fn sender_key(sender_id: Option<Uuid>, sender_guest_id: Option<Uuid>) -> Uuid {
+    sender_id.or(sender_guest_id).unwrap_or(DELETED_USER_ID)
 }
 
 /// The URL an attachment downloads from.

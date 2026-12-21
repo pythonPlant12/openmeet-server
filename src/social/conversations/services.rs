@@ -19,13 +19,16 @@ use uuid::Uuid;
 
 use super::models::{Conversation, ConversationMember, NewConversation, NewConversationMember};
 use crate::{
-    auth::models::DELETED_USER_ID,
+    auth::{ChatActor, guest_passes::MeetingChatGuest, models::DELETED_USER_ID},
     common::{ApiError, ApiResult},
     rooms::{
         calls::services::{LiveCallResponse, live_calls_for_conversations},
-        meetings::services::authorize_meeting_chat,
+        meetings::services::{authorize_meeting_chat, authorize_meeting_chat_guest},
     },
-    schema::{conversation_hidden_states, conversation_members, conversation_pins, conversations},
+    schema::{
+        conversation_hidden_states, conversation_members, conversation_messages, conversation_pins,
+        conversations,
+    },
     social::groups::services::GroupAccessPolicy,
 };
 
@@ -294,7 +297,7 @@ async fn message_counts_for_conversations(
         "SELECT messages.conversation_id,
                 COUNT(*)::BIGINT AS message_count,
                 COUNT(*) FILTER (
-                    WHERE messages.sender_id <> $1
+                    WHERE messages.sender_id IS DISTINCT FROM $1
                       AND messages.sequence > COALESCE(reads.last_read_sequence, 0)
                 )::BIGINT AS unread_count,
                 BOOL_OR(COALESCE(reads.marked_unread, FALSE)) AS marked_unread
@@ -358,6 +361,73 @@ pub(crate) async fn authorize_listed_conversation(
         )),
         ConversationKind::Group | ConversationKind::Direct => Ok(()),
     }
+}
+
+/// Checks that whoever uses a meeting chat route may read or write the conversation: a signed-in user by the
+/// rules of [`authorize_conversation_access`], or a guest only in the meeting chat of the room their pass is
+/// for. Returns the conversation's kind. Fails with 404 for an unknown conversation and 403 otherwise.
+pub(crate) async fn authorize_chat_actor(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    actor: &ChatActor,
+    access: ConversationAccess,
+) -> ApiResult<ConversationKind> {
+    match actor {
+        ChatActor::User(user) => {
+            authorize_conversation(conn, conversation_id, user.id(), access).await
+        }
+        ChatActor::Guest(guest) => {
+            authorize_guest_conversation(conn, conversation_id, guest).await?;
+            Ok(ConversationKind::Meeting)
+        }
+    }
+}
+
+/// A guest may use one conversation: the meeting chat of the room their pass is for. Returns it.
+async fn authorize_guest_conversation(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    guest: &MeetingChatGuest,
+) -> ApiResult<Conversation> {
+    let conversation: Conversation = conversations::table
+        .find(conversation_id)
+        .select(Conversation::as_select())
+        .first(conn)
+        .await
+        .map_err(ApiError::when_not_found("Conversation not found"))?;
+    match (
+        ConversationKind::of(&conversation),
+        conversation.meeting_room_id.as_deref(),
+    ) {
+        (Some(ConversationKind::Meeting), Some(room_id)) => {
+            authorize_meeting_chat_guest(room_id, guest)?;
+            Ok(conversation)
+        }
+        _ => Err(ApiError::forbidden("Conversation access denied")),
+    }
+}
+
+/// The meeting chat as a guest sees it, with the messages from others after `last_read_sequence`, the read
+/// progress their pass keeps, as unread. Fails like [`authorize_chat_actor`].
+pub(crate) async fn guest_conversation(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    guest: &MeetingChatGuest,
+    last_read_sequence: i64,
+) -> ApiResult<ConversationResponse> {
+    let conversation = authorize_guest_conversation(conn, conversation_id, guest).await?;
+    // Only a direct conversation reads the viewer's ID, and a guest's is always a meeting chat.
+    let mut response = conversation_response(&conversation, guest.guest_id(), None)?;
+    let messages = conversation_messages::table
+        .filter(conversation_messages::conversation_id.eq(conversation_id));
+    response.message_count = messages.count().get_result(conn).await?;
+    response.unread_count = messages
+        .filter(conversation_messages::sequence.gt(last_read_sequence))
+        .filter(conversation_messages::sender_guest_id.is_distinct_from(guest.guest_id()))
+        .count()
+        .get_result(conn)
+        .await?;
+    Ok(response)
 }
 
 async fn authorize_conversation(
@@ -613,17 +683,22 @@ pub(crate) async fn other_participants(
 }
 
 /// Moves the conversation to the top of every list after a new message, and shows it again to the
-/// participants other than the sender who hid it. The caller has authorized the sender.
+/// participants other than the sender who hid it. A guest sender (`None`) has no account. The caller has
+/// authorized the sender.
 pub(crate) async fn bump_for_new_message(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
-    sender_id: Uuid,
+    sender_id: Option<Uuid>,
 ) -> QueryResult<()> {
     touch(conn, conversation_id).await?;
     diesel::delete(
         conversation_hidden_states::table
             .filter(conversation_hidden_states::conversation_id.eq(conversation_id))
-            .filter(conversation_hidden_states::user_id.ne(sender_id)),
+            .filter(
+                conversation_hidden_states::user_id
+                    .nullable()
+                    .is_distinct_from(sender_id),
+            ),
     )
     .execute(conn)
     .await?;

@@ -11,8 +11,9 @@ use uuid::Uuid;
 
 use super::super::{
     handlers::{
-        alert_new_message, conversation_participants, ensure_message_in_conversation,
-        insert_message, message_response, reply_preview,
+        Recipients, alert_new_message, authorize_sender, conversation_participants,
+        ensure_message_in_conversation, insert_message, message_response,
+        publish_conversation_change, reply_preview,
     },
     models::{
         ConversationMessage, ConversationMessageAttachment, NewConversationMessageAttachment,
@@ -22,17 +23,11 @@ use super::super::{
 };
 use crate::{
     AppState,
-    auth::{
-        CurrentUser,
-        permissions::services::{Permission, require_permission},
-    },
+    auth::ChatActor,
     common::{ApiError, ApiResult},
     schema::{conversation_message_attachments, conversation_messages},
-    social::{
-        conversations::services::{
-            authorize_conversation_access, authorize_conversation_read, bump_for_new_message,
-        },
-        events::services::SocialResource,
+    social::conversations::services::{
+        ConversationAccess, authorize_chat_actor, bump_for_new_message,
     },
     storage::ObjectStorage,
 };
@@ -72,19 +67,25 @@ struct UploadedAttachment {
 
 // POST /social/conversations/{id}/messages/attachments
 /// Sends a message with files, as multipart: optional `content` and `replyToSequence`, and up to 10 `file`
-/// fields, each audio file optionally followed by its `voice` details.
+/// fields, each audio file optionally followed by its `voice` details. A guest may send one only in the
+/// meeting chat of the room they are in.
 pub(super) async fn create_message_with_attachments(
     State(state): State<AppState>,
-    user: CurrentUser,
+    actor: ChatActor,
     Path(conversation_id): Path<Uuid>,
     multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<ConversationMessageResponse>)> {
-    let user_id = user.id();
     // Check membership before accepting or writing attachment data.
     {
         let mut conn = state.pool.get().await?;
-        require_permission(&mut conn, user_id, Permission::MessagesSend).await?;
-        authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+        authorize_sender(&state, &mut conn, &actor).await?;
+        authorize_chat_actor(
+            &mut conn,
+            conversation_id,
+            &actor,
+            ConversationAccess::Write,
+        )
+        .await?;
     }
     let (content, reply_to_sequence, pending_attachments) =
         parse_attachment_message(multipart, conversation_id).await?;
@@ -108,16 +109,17 @@ pub(super) async fn create_message_with_attachments(
     };
 
     let attachments = &uploaded_attachments;
-    let result: ApiResult<(ConversationMessage, String, Vec<Uuid>)> = conn
+    let sender = &actor;
+    let result: ApiResult<(ConversationMessage, String, Recipients)> = conn
         .transaction(async move |conn| {
             // Membership and reply target can change while multipart data is being received.
-            authorize_conversation_access(conn, conversation_id, user_id).await?;
+            authorize_chat_actor(conn, conversation_id, sender, ConversationAccess::Write).await?;
             if let Some(sequence) = reply_to_sequence {
                 ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             }
             let recipients = conversation_participants(conn, conversation_id).await?;
             let (message, sender_nickname) =
-                insert_message(conn, conversation_id, user_id, content, reply_to_sequence).await?;
+                insert_message(conn, conversation_id, sender, content, reply_to_sequence).await?;
             if !attachments.is_empty() {
                 let rows = attachments
                     .iter()
@@ -140,7 +142,7 @@ pub(super) async fn create_message_with_attachments(
                     .execute(conn)
                     .await?;
             }
-            bump_for_new_message(conn, conversation_id, user_id).await?;
+            bump_for_new_message(conn, conversation_id, sender.user_id()).await?;
 
             Ok((message, sender_nickname, recipients))
         })
@@ -153,14 +155,12 @@ pub(super) async fn create_message_with_attachments(
         }
     };
 
-    state
-        .social_events
-        .publish(recipients.iter().copied(), SocialResource::Conversations);
+    publish_conversation_change(&state, conversation_id, &recipients);
     alert_new_message(
         &state,
         &mut conn,
         &message,
-        &recipients,
+        &recipients.users,
         !attachment_responses.is_empty(),
     )
     .await;
@@ -178,13 +178,14 @@ pub(super) async fn create_message_with_attachments(
 }
 
 // GET /social/conversations/{id}/attachments/{attachment_id}
+/// A guest may download only the attachments of the meeting chat of the room they are in.
 pub(super) async fn get_message_attachment(
     State(state): State<AppState>,
-    user: CurrentUser,
+    actor: ChatActor,
     Path((conversation_id, attachment_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Response> {
     let mut conn = state.pool.get().await?;
-    authorize_conversation_read(&mut conn, conversation_id, user.id()).await?;
+    authorize_chat_actor(&mut conn, conversation_id, &actor, ConversationAccess::Read).await?;
 
     let attachment = conversation_message_attachments::table
         .inner_join(conversation_messages::table.on(

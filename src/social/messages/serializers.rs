@@ -28,7 +28,10 @@ pub(super) struct ListConversationMessagesQuery {
 pub(super) struct ConversationMessageResponse {
     pub(super) sequence: i64,
     pub(super) conversation_id: Uuid,
+    /// The sender's account, or a guest's in-room ID when `sender_is_guest`.
     pub(super) sender_id: Uuid,
+    /// A guest in a meeting sent it: they have no account, only the display name they joined with.
+    pub(super) sender_is_guest: bool,
     pub(super) sender_name: String,
     pub(super) sender_nickname: String,
     pub(super) content: String,

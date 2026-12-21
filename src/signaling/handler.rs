@@ -10,13 +10,14 @@ use metrics::{counter, gauge};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex as StdMutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::GuestPasses;
 use crate::auth::services::{TokenRejection, authenticate};
 use crate::rooms::MeetingRecorder;
 use crate::rooms::calls::services::{SfuRoomAuthorization, authorize_sfu_room};
@@ -27,13 +28,13 @@ use crate::sfu::{
     repository::RoomRepository,
     room::Room,
 };
-use crate::signaling::message::{ChatMessagePayload, SignalingMessage};
+use crate::signaling::message::SignalingMessage;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_remote::TrackRemote;
 
-const CHAT_RATE_LIMIT: usize = 10;
-const CHAT_RATE_WINDOW: Duration = Duration::from_secs(5);
+const MUTE_RATE_LIMIT: usize = 10;
+const MUTE_RATE_WINDOW: Duration = Duration::from_secs(5);
 const SIGNALING_PROTOCOL_VERSION: u16 = 2;
 const MAX_SIGNALING_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -113,6 +114,7 @@ pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppStat
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let room_repo = Arc::clone(&state.room_repo);
     let meeting_recorder = state.meeting_recorder.clone();
+    let guest_passes = state.guest_passes.clone();
     let (mut sender, mut receiver) = socket.split();
 
     // Channel for sending messages to this client
@@ -162,7 +164,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     let mut current_room_id: Option<String> = None;
     let mut participant_name: Option<String> = None;
     let mut identity = SessionIdentity::default();
-    let mut recent_chat_messages = VecDeque::with_capacity(CHAT_RATE_LIMIT);
+    let mut recent_mutes = VecDeque::with_capacity(MUTE_RATE_LIMIT);
 
     // Clone for use in recv_task (Arc clone is cheap, String clone is needed)
     let room_repo_clone = Arc::clone(&room_repo);
@@ -227,9 +229,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 &mut participant_name,
                                 &tx,
                                 &room_repo_clone,
-                                &mut recent_chat_messages,
+                                &mut recent_mutes,
                                 &state.pool,
                                 &state.meeting_recorder,
+                                &state.guest_passes,
                                 identity.user_id,
                                 identity.display_name.as_deref(),
                             )
@@ -281,6 +284,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     // Every exit path ends here, including removals that did not go through this socket's cleanup.
     meeting_recorder.participant_left(&participant_id);
+    // A guest's meeting chat pass ends with their connection.
+    guest_passes.revoke(&participant_id);
 
     info!("WebSocket connection closed: {}", participant_id);
 
@@ -370,16 +375,16 @@ async fn cleanup_participant_from_room(
     true
 }
 
-/// Per-connection limit on chat messages and reactions within a sliding window.
-fn allow_sender_chat_action(recent: &mut VecDeque<Instant>) -> bool {
+/// Per-connection limit on mutes within a sliding window, so nobody can flood another person with them.
+fn allow_sender_mute(recent: &mut VecDeque<Instant>) -> bool {
     let now = Instant::now();
     while recent
         .front()
-        .is_some_and(|sent_at| now.duration_since(*sent_at) >= CHAT_RATE_WINDOW)
+        .is_some_and(|sent_at| now.duration_since(*sent_at) >= MUTE_RATE_WINDOW)
     {
         recent.pop_front();
     }
-    if recent.len() >= CHAT_RATE_LIMIT {
+    if recent.len() >= MUTE_RATE_LIMIT {
         return false;
     }
     recent.push_back(now);
@@ -394,9 +399,10 @@ async fn handle_message(
     participant_name: &mut Option<String>,
     tx: &mpsc::UnboundedSender<SignalingMessage>,
     room_repo: &Arc<dyn RoomRepository>,
-    recent_chat_messages: &mut VecDeque<Instant>,
+    recent_mutes: &mut VecDeque<Instant>,
     pool: &crate::db::DbPool,
     meeting_recorder: &MeetingRecorder,
+    guest_passes: &GuestPasses,
     session_user_id: Option<Uuid>,
     session_display_name: Option<&str>,
 ) {
@@ -545,7 +551,6 @@ async fn handle_message(
 
                 // Get list of existing participants before adding new one (including media states)
                 let existing_participants = room.get_participants_with_media_state();
-                let chat_history = room.chat_history();
 
                 // Create participant and add to room
                 let mut participant = Participant::new(participant_id.to_string(), name.clone());
@@ -813,14 +818,20 @@ async fn handle_message(
                 *current_room_id = Some(room_id.clone());
                 *participant_name = Some(name.clone());
 
+                // A guest in a meeting room gets the pass of its meeting chat, which ends when this
+                // connection does. Signed-in people use their own token, a call uses its conversation's chat,
+                // and a screen share does not chat.
+                let guest_chat_token = (session_user_id.is_none()
+                    && screen_share_of.is_none()
+                    && room_authorization == SfuRoomAuthorization::Legacy)
+                    .then(|| guest_passes.issue(&room_id, participant_id, &name))
+                    .flatten();
+
                 // Send confirmation to the joining participant
                 let _ = tx.send(SignalingMessage::Joined {
                     participant_id: participant_id.to_string(),
                     participant_name: name,
-                });
-
-                let _ = tx.send(SignalingMessage::ChatHistory {
-                    messages: chat_history,
+                    guest_chat_token,
                 });
 
                 // Send list of existing participants to the new joiner (with media states)
@@ -1628,8 +1639,7 @@ async fn handle_message(
             {
                 return;
             }
-            // Mutes share the sender's chat budget, so nobody can flood another person with them.
-            if !allow_sender_chat_action(recent_chat_messages) {
+            if !allow_sender_mute(recent_mutes) {
                 warn!("Rate-limited mute from {}", participant_id);
                 return;
             }
@@ -1647,85 +1657,6 @@ async fn handle_message(
                 },
             ) {
                 warn!("Failed to send mute to {}: {}", target_id, e);
-            }
-        }
-
-        SignalingMessage::ChatMessage {
-            message,
-            reply_to_id,
-            ..
-        } => {
-            if let Some(room_id) = current_room_id {
-                if let Some(room_lock) = room_repo.get_room(room_id).await {
-                    let mut room = room_lock.write().await;
-                    if !room.has_active_participant(participant_id, session_user_id) {
-                        return;
-                    }
-
-                    let message = message.trim();
-                    if message.is_empty() || message.chars().count() > 2_000 {
-                        warn!("Rejected invalid chat message from {}", participant_id);
-                        return;
-                    }
-                    if !allow_sender_chat_action(recent_chat_messages) {
-                        warn!("Rate-limited chat message from {}", participant_id);
-                        return;
-                    }
-
-                    if !room.allow_chat_message() {
-                        warn!("Rate-limited chat messages in room {}", room_id);
-                        return;
-                    }
-                    let sender_name = participant_name
-                        .clone()
-                        .unwrap_or_else(|| "Unknown".to_string());
-                    let timestamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let chat_message = ChatMessagePayload {
-                        participant_id: participant_id.to_string(),
-                        participant_name: sender_name.clone(),
-                        message: message.to_string(),
-                        timestamp,
-                        // A quote of a message that has left the history is dropped, not rejected.
-                        reply_to: reply_to_id.and_then(|id| room.chat_reply_preview(id)),
-                        ..ChatMessagePayload::default()
-                    };
-
-                    info!("💬 {} sent message in room {}", sender_name, room_id);
-                    let chat_message = room.record_chat_message(chat_message);
-                    room.broadcast(chat_message.into_signaling_message());
-                }
-            }
-        }
-
-        SignalingMessage::ChatReaction { message_id, emoji } => {
-            let Ok(emoji) = crate::social::messages::services::validate_reaction(&emoji) else {
-                warn!("Rejected invalid chat reaction from {}", participant_id);
-                return;
-            };
-            if let Some(room_id) = current_room_id {
-                if let Some(room_lock) = room_repo.get_room(room_id).await {
-                    let mut room = room_lock.write().await;
-                    if !room.has_active_participant(participant_id, session_user_id) {
-                        return;
-                    }
-                    // Reactions share the sender's chat budget, so toggling cannot flood the room.
-                    if !allow_sender_chat_action(recent_chat_messages) {
-                        warn!("Rate-limited chat reaction from {}", participant_id);
-                        return;
-                    }
-
-                    if let Some(reactions) =
-                        room.toggle_chat_reaction(message_id, participant_id, &emoji)
-                    {
-                        room.broadcast(SignalingMessage::ChatReactionsChanged {
-                            message_id,
-                            reactions,
-                        });
-                    }
-                }
             }
         }
 

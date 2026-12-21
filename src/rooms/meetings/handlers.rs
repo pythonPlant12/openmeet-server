@@ -21,13 +21,13 @@ use super::{
     },
     services::{
         MeetingRoomAdmission, admission_for, admit_to_meeting_room, authorize_meeting_chat,
-        find_room, is_eligible, is_valid_room_id,
+        authorize_meeting_chat_guest, find_room, is_eligible, is_valid_room_id,
     },
 };
 use crate::{
     AppState,
     auth::{
-        CurrentUser,
+        ChatActor, CurrentUser,
         models::DELETED_USER_ID,
         permissions::services::{Permission, require_permission},
     },
@@ -38,7 +38,8 @@ use crate::{
     },
     social::{
         conversations::services::{
-            ConversationAccess, ConversationResponse, meeting_chat, user_conversation,
+            ConversationAccess, ConversationResponse, guest_conversation, meeting_chat,
+            user_conversation,
         },
         events::services::SocialResource,
         groups::services::{GroupAccessPolicy, hash_group_password},
@@ -77,15 +78,18 @@ pub(super) async fn create_meeting_room(
 }
 
 // POST /social/meeting-rooms/{room_id}/chat
-/// The meeting chat of the room the user is in, created on first use. Its messages go through the
-/// conversation routes.
+/// The meeting chat of the room the user or guest is in, created on first use. Its messages go through the
+/// conversation routes. A chat a guest opens first has no account to be its creator, so the deleted-account
+/// placeholder is.
 pub(super) async fn open_meeting_chat(
     State(state): State<AppState>,
-    user: CurrentUser,
+    actor: ChatActor,
     Path(room_id): Path<String>,
 ) -> ApiResult<Json<ConversationResponse>> {
-    let user_id = user.id();
     validate_room_id(&room_id)?;
+    if let ChatActor::Guest(guest) = &actor {
+        authorize_meeting_chat_guest(&room_id, guest)?;
+    }
     // The user's join reaches meeting history a moment after it happens.
     state.meeting_recorder.settled().await;
     let mut conn = state.pool.get().await?;
@@ -99,9 +103,23 @@ pub(super) async fn open_meeting_chat(
             "A call uses the chat of its conversation",
         ));
     }
-    authorize_meeting_chat(&mut conn, &room_id, user_id, ConversationAccess::Write).await?;
-    let chat = meeting_chat(&mut conn, &room_id, user_id).await?;
-    Ok(Json(user_conversation(&mut conn, chat.id, user_id).await?))
+    match &actor {
+        ChatActor::User(user) => {
+            authorize_meeting_chat(&mut conn, &room_id, user.id(), ConversationAccess::Write)
+                .await?;
+            let chat = meeting_chat(&mut conn, &room_id, user.id()).await?;
+            Ok(Json(
+                user_conversation(&mut conn, chat.id, user.id()).await?,
+            ))
+        }
+        ChatActor::Guest(guest) => {
+            let chat = meeting_chat(&mut conn, &room_id, DELETED_USER_ID).await?;
+            let last_read_sequence = state.guest_passes.last_read_sequence(guest);
+            Ok(Json(
+                guest_conversation(&mut conn, chat.id, guest, last_read_sequence).await?,
+            ))
+        }
+    }
 }
 
 // GET /social/meeting-rooms/{room_id}
