@@ -12,12 +12,12 @@ use uuid::Uuid;
 use super::{
     models::UserDiscovery,
     serializers::{
-        ProfileRelationship, SearchUsersQuery, UpdateSelfProfileRequest, UserDiscoveryResponse,
-        UserProfile,
+        FriendshipStatus, ProfileRelationship, SearchUsersQuery, UpdateSelfProfileRequest,
+        UserDiscoveryResponse, UserProfile,
     },
     services::{
         AvatarQuery, USER_NOT_FOUND, UserStatus, avatar_response, delete_avatar,
-        parse_avatar_upload, replace_avatar, user_avatar_url, user_search_pattern,
+        parse_avatar_upload, replace_avatar, user_avatar_url, user_not_found, user_search_pattern,
         validated_user_search_query,
     },
 };
@@ -83,36 +83,33 @@ pub(super) async fn get_user_profile(
     user: CurrentUser,
     Path(target_user_id): Path<Uuid>,
 ) -> ApiResult<Json<UserProfile>> {
-    let user_id = user.id();
     let mut conn = state.pool.get().await?;
-
-    let user: User = users::table
+    let target: User = users::table
         .filter(users::id.eq(target_user_id))
         .select(User::as_select())
         .first(&mut conn)
         .await
         .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
-    let relationship = if user_id == target_user_id {
-        ProfileRelationship::Owner
-    } else if friends::services::are_friends(&mut conn, user_id, target_user_id).await? {
-        ProfileRelationship::Friend
-    } else {
-        ProfileRelationship::None
-    };
-    let has_incoming_friend_request = relationship == ProfileRelationship::None
-        && has_incoming_friend_request(&mut conn, user_id, target_user_id).await?;
-    let last_seen_at = if relationship == ProfileRelationship::None && !has_incoming_friend_request
-    {
-        None
-    } else {
-        last_seen_at(&mut conn, target_user_id).await?
-    };
-    Ok(Json(profile_response(
-        user,
-        last_seen_at,
-        relationship,
-        has_incoming_friend_request,
-    )?))
+    Ok(Json(viewer_profile(&mut conn, user.id(), target).await?))
+}
+
+// GET /social/users/by-nickname/{nickname}/profile
+pub(super) async fn get_user_profile_by_nickname(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(nickname): Path<String>,
+) -> ApiResult<Json<UserProfile>> {
+    // Nicknames are stored normalized, so a profile link matches whatever case it was typed in.
+    let nickname = normalize_nickname(&nickname).ok_or_else(user_not_found)?;
+    let mut conn = state.pool.get().await?;
+    let target: User = users::table
+        .filter(users::nickname.eq(nickname))
+        .filter(users::id.ne(DELETED_USER_ID))
+        .select(User::as_select())
+        .first(&mut conn)
+        .await
+        .map_err(ApiError::when_not_found(USER_NOT_FOUND))?;
+    Ok(Json(viewer_profile(&mut conn, user.id(), target).await?))
 }
 
 // GET /social/users/{id}/avatar
@@ -161,7 +158,7 @@ pub(super) async fn get_self_profile(
         user,
         last_seen_at,
         ProfileRelationship::Owner,
-        false,
+        FriendshipStatus::None,
     )?))
 }
 
@@ -232,7 +229,7 @@ pub(super) async fn update_self_profile(
         user,
         None,
         ProfileRelationship::Owner,
-        false,
+        FriendshipStatus::None,
     )?))
 }
 
@@ -250,7 +247,7 @@ pub(super) async fn upload_avatar(
         user,
         None,
         ProfileRelationship::Owner,
-        false,
+        FriendshipStatus::None,
     )?))
 }
 
@@ -291,12 +288,43 @@ pub(super) async fn remove_avatar(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The person's profile as the viewer may see it.
+async fn viewer_profile(
+    conn: &mut AsyncPgConnection,
+    viewer_id: Uuid,
+    user: User,
+) -> ApiResult<UserProfile> {
+    let (relationship, friendship) = if user.id == viewer_id {
+        (ProfileRelationship::Owner, FriendshipStatus::None)
+    } else {
+        let friendship = friendship_status(
+            viewer_id,
+            friendship_between(conn, viewer_id, user.id).await?,
+        );
+        let relationship = if friendship == FriendshipStatus::Friends {
+            ProfileRelationship::Friend
+        } else {
+            ProfileRelationship::None
+        };
+        (relationship, friendship)
+    };
+    let last_seen_at = if relationship == ProfileRelationship::None
+        && friendship != FriendshipStatus::RequestReceived
+    {
+        None
+    } else {
+        last_seen_at(conn, user.id).await?
+    };
+    profile_response(user, last_seen_at, relationship, friendship)
+}
+
 fn profile_response(
     user: User,
     last_seen_at: Option<DateTime<Utc>>,
     relationship: ProfileRelationship,
-    has_incoming_friend_request: bool,
+    friendship: FriendshipStatus,
 ) -> ApiResult<UserProfile> {
+    let has_incoming_friend_request = friendship == FriendshipStatus::RequestReceived;
     let status = UserStatus::from_db_value(&user.status).ok_or_else(|| {
         ApiError::internal(format!(
             "invalid persisted status {:?} for user {}",
@@ -335,6 +363,7 @@ fn profile_response(
             presence.and(last_seen_at)
         },
         relationship,
+        friendship,
     })
 }
 
@@ -364,20 +393,36 @@ async fn last_seen_at(
         .optional()
 }
 
-async fn has_incoming_friend_request(
+/// The friendship row between the two users, as its requester and status. A pair has at most one.
+async fn friendship_between(
     conn: &mut AsyncPgConnection,
     viewer_id: Uuid,
-    requester_id: Uuid,
-) -> QueryResult<bool> {
+    other_user_id: Uuid,
+) -> QueryResult<Option<(Uuid, String)>> {
     friendships::table
-        .filter(friendships::status.eq(friends::services::FRIENDSHIP_PENDING))
-        .filter(friendships::requester_id.eq(requester_id))
-        .filter(friendships::addressee_id.eq(viewer_id))
-        .select(friendships::id)
-        .first::<Uuid>(conn)
+        .filter(
+            friendships::requester_id
+                .eq(viewer_id)
+                .and(friendships::addressee_id.eq(other_user_id))
+                .or(friendships::requester_id
+                    .eq(other_user_id)
+                    .and(friendships::addressee_id.eq(viewer_id))),
+        )
+        .select((friendships::requester_id, friendships::status))
+        .first::<(Uuid, String)>(conn)
         .await
         .optional()
-        .map(|friendship| friendship.is_some())
+}
+
+fn friendship_status(viewer_id: Uuid, friendship: Option<(Uuid, String)>) -> FriendshipStatus {
+    match friendship {
+        None => FriendshipStatus::None,
+        Some((_, status)) if status == friends::services::FRIENDSHIP_ACCEPTED => {
+            FriendshipStatus::Friends
+        }
+        Some((requester_id, _)) if requester_id == viewer_id => FriendshipStatus::RequestSent,
+        Some(_) => FriendshipStatus::RequestReceived,
+    }
 }
 
 fn normalize_name(value: &str) -> Option<String> {
@@ -394,13 +439,16 @@ fn normalize_status_message(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_name, normalize_status_message, profile_response};
+    use super::{friendship_status, normalize_name, normalize_status_message, profile_response};
     use chrono::Utc;
     use uuid::Uuid;
 
     use crate::{
         auth::{models::User, services::normalize_nickname},
-        social::users::{serializers::ProfileRelationship, services::UserStatus},
+        social::users::{
+            serializers::{FriendshipStatus, ProfileRelationship},
+            services::UserStatus,
+        },
     };
 
     #[test]
@@ -423,7 +471,7 @@ mod tests {
             profile_test_user(),
             Some(last_seen_at),
             ProfileRelationship::None,
-            true,
+            FriendshipStatus::RequestReceived,
         )
         .unwrap();
 
@@ -438,11 +486,35 @@ mod tests {
             profile_test_user(),
             Some(last_seen_at),
             ProfileRelationship::None,
-            false,
+            FriendshipStatus::RequestSent,
         )
         .unwrap();
         assert_eq!(outgoing_request.status, UserStatus::Offline);
         assert!(!outgoing_request.is_online);
+    }
+
+    #[test]
+    fn friendship_follows_the_request_direction() {
+        let viewer = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        assert_eq!(friendship_status(viewer, None), FriendshipStatus::None);
+        assert_eq!(
+            friendship_status(viewer, Some((viewer, "pending".to_string()))),
+            FriendshipStatus::RequestSent
+        );
+        assert_eq!(
+            friendship_status(viewer, Some((other, "pending".to_string()))),
+            FriendshipStatus::RequestReceived
+        );
+        assert_eq!(
+            friendship_status(viewer, Some((viewer, "accepted".to_string()))),
+            FriendshipStatus::Friends
+        );
+        assert_eq!(
+            friendship_status(viewer, Some((other, "accepted".to_string()))),
+            FriendshipStatus::Friends
+        );
     }
 
     fn profile_test_user() -> User {
