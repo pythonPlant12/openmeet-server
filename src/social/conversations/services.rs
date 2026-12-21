@@ -21,7 +21,7 @@ use crate::{
     auth::models::DELETED_USER_ID,
     common::{ApiError, ApiResult},
     rooms::calls::services::{LiveCallResponse, live_calls_for_conversations},
-    schema::{conversation_hidden_states, conversation_members, conversations},
+    schema::{conversation_hidden_states, conversation_members, conversation_pins, conversations},
     social::groups::services::GroupAccessPolicy,
 };
 
@@ -65,6 +65,8 @@ pub(crate) struct ConversationResponse {
     pub(crate) message_count: i64,
     pub(crate) unread_count: i64,
     pub(crate) marked_unread: bool,
+    /// When the signed-in user pinned the conversation, or `None` when they have not. Only they see it.
+    pub(crate) pinned_at: Option<DateTime<Utc>>,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) updated_at: DateTime<Utc>,
     /// The conversation's live call, if any. Only members receive a conversation, so a person's calls with
@@ -72,8 +74,8 @@ pub(crate) struct ConversationResponse {
     pub(crate) live_call: Option<LiveCallResponse>,
 }
 
-/// The conversation as `current_user_id` sees it, with `role` as their group role. Counts and the live
-/// call start empty; [`user_conversations`] fills them in. Fails with 403 when the user is not one of a
+/// The conversation as `current_user_id` sees it, with `role` as their group role. Counts, the pin, and the
+/// live call start empty; [`user_conversations`] fills them in. Fails with 403 when the user is not one of a
 /// direct conversation's two users.
 pub(crate) fn conversation_response(
     conversation: &Conversation,
@@ -112,6 +114,7 @@ pub(crate) fn conversation_response(
         message_count: 0,
         unread_count: 0,
         marked_unread: false,
+        pinned_at: None,
         created_at: conversation.created_at,
         updated_at: conversation.updated_at,
         live_call: None,
@@ -136,8 +139,8 @@ pub(crate) fn group_avatar_url_with_revision(group_id: Uuid, updated_at: DateTim
     )
 }
 
-/// The user's groups and the direct conversations they have not hidden, with message counts and live
-/// calls, most recently active first.
+/// The user's groups and the direct conversations they have not hidden, with message counts, their pins,
+/// and live calls: pinned conversations first, newest pin first, then the most recently active.
 pub(crate) async fn user_conversations(
     conn: &mut AsyncPgConnection,
     user_id: Uuid,
@@ -195,14 +198,31 @@ pub(crate) async fn user_conversations(
         .collect::<Vec<_>>();
     let message_counts = message_counts_for_conversations(conn, user_id, &conversation_ids).await?;
     let mut live_calls = live_calls_for_conversations(conn, &conversation_ids, Utc::now()).await?;
+    let pins: HashMap<Uuid, DateTime<Utc>> = conversation_pins::table
+        .filter(conversation_pins::user_id.eq(user_id))
+        .select((
+            conversation_pins::conversation_id,
+            conversation_pins::pinned_at,
+        ))
+        .load::<(Uuid, DateTime<Utc>)>(conn)
+        .await?
+        .into_iter()
+        .collect();
     for conversation in &mut response {
         let counts = message_counts.get(&conversation.id);
         conversation.message_count = counts.map(|counts| counts.message_count).unwrap_or(0);
         conversation.unread_count = counts.map(|counts| counts.unread_count).unwrap_or(0);
         conversation.marked_unread = counts.is_some_and(|counts| counts.marked_unread);
         conversation.live_call = live_calls.remove(&conversation.id);
+        conversation.pinned_at = pins.get(&conversation.id).copied();
     }
-    response.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    // `None` orders before `Some`, so descending puts pinned conversations first.
+    response.sort_by(|left, right| {
+        right
+            .pinned_at
+            .cmp(&left.pinned_at)
+            .then(right.updated_at.cmp(&left.updated_at))
+    });
     Ok(response)
 }
 
@@ -438,8 +458,8 @@ pub(crate) async fn add_member(
     touch(conn, group_id).await
 }
 
-/// Removes the user from a group. Returns whether they were a member. The caller has authorized the
-/// removal and passed on the group first if the user created it.
+/// Removes the user from a group with their pin on it. Returns whether they were a member. The caller has
+/// authorized the removal and passed on the group first if the user created it.
 pub(crate) async fn remove_member(
     conn: &mut AsyncPgConnection,
     group_id: Uuid,
@@ -455,8 +475,25 @@ pub(crate) async fn remove_member(
     if removed == 0 {
         return Ok(false);
     }
+    unpin(conn, group_id, user_id).await?;
     touch(conn, group_id).await?;
     Ok(true)
+}
+
+/// Removes the user's pin on the conversation, if any. The caller acts for that user.
+pub(super) async fn unpin(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> QueryResult<()> {
+    diesel::delete(
+        conversation_pins::table
+            .filter(conversation_pins::user_id.eq(user_id))
+            .filter(conversation_pins::conversation_id.eq(conversation_id)),
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Changes a group member's role. Returns whether the user is a member. The caller has authorized the
@@ -542,7 +579,7 @@ fn group_successor(members: &[(Uuid, String, DateTime<Utc>)], leaving: Uuid) -> 
         .map(|(id, _, _)| *id)
 }
 
-/// Deletes the conversations with their members, messages, read and hidden states, and calls, which the
+/// Deletes the conversations with their members, messages, read and hidden states, pins, and calls, which the
 /// foreign keys cascade. Returns their group avatar storage keys for the caller to delete. The caller has
 /// authorized the deletion and has read whatever it needs from the cascaded rows.
 pub(crate) async fn delete_conversations(
@@ -626,8 +663,8 @@ pub(crate) async fn release_user_conversations(
 }
 
 /// Last step of account deletion: groups that still name the user as creator after they left name the
-/// deleted-account placeholder, so the groups stay. The user's member rows, read and hidden states, and
-/// direct-message requests go with the `users` row through their foreign keys. The caller has authorized
+/// deleted-account placeholder, so the groups stay. The user's member rows, read and hidden states, pins,
+/// and direct-message requests go with the `users` row through their foreign keys. The caller has authorized
 /// the deletion and runs this in its transaction.
 pub(crate) async fn delete_user_data(
     conn: &mut AsyncPgConnection,

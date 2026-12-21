@@ -15,7 +15,7 @@ use super::{
     },
     services::{
         ConversationKind, ConversationResponse, authorize_conversation_access,
-        conversation_response, mark_read, user_conversations,
+        conversation_response, mark_read, unpin, user_conversations,
     },
 };
 use crate::{
@@ -23,7 +23,8 @@ use crate::{
     auth::CurrentUser,
     common::{ApiError, ApiResult},
     schema::{
-        conversation_hidden_states, conversation_messages, conversations, direct_message_requests,
+        conversation_hidden_states, conversation_messages, conversation_pins, conversations,
+        direct_message_requests, users,
     },
     social::{
         events::services::SocialResource, friends::services::are_friends,
@@ -77,6 +78,8 @@ pub(super) async fn hide_direct_conversation(
         .do_nothing()
         .execute(&mut conn)
         .await?;
+    // A hidden conversation is not in the list, so its pin would only use up one of the user's pins.
+    unpin(&mut conn, conversation_id, user_id).await?;
     state
         .social_events
         .publish([user_id], SocialResource::Conversations);
@@ -335,6 +338,81 @@ pub(super) async fn mark_conversation_unread(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// POST /social/conversations/{id}/pin
+/// Pins the conversation for the current user only. A conversation that is already pinned keeps its pinned
+/// time. Fails with 409 when the user already has the most pinned conversations.
+pub(super) async fn pin_conversation(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(conversation_id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let user_id = user.id();
+    let mut conn = state.pool.get().await?;
+    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    conn.transaction(async move |conn| -> ApiResult<()> {
+        // Locking the user's row makes concurrent pins by the same user wait, so together they cannot pass
+        // the limit.
+        users::table
+            .find(user_id)
+            .select(users::id)
+            .for_no_key_update()
+            .first::<Uuid>(conn)
+            .await?;
+        let pinned: Vec<Uuid> = conversation_pins::table
+            .filter(conversation_pins::user_id.eq(user_id))
+            .select(conversation_pins::conversation_id)
+            .load(conn)
+            .await?;
+        if pinned.contains(&conversation_id) {
+            return Ok(());
+        }
+        ensure_pin_allowed(pinned.len())?;
+        diesel::insert_into(conversation_pins::table)
+            .values((
+                conversation_pins::user_id.eq(user_id),
+                conversation_pins::conversation_id.eq(conversation_id),
+            ))
+            .execute(conn)
+            .await?;
+        Ok(())
+    })
+    .await?;
+    // The user's other devices reorder their lists.
+    state
+        .social_events
+        .publish([user_id], SocialResource::Conversations);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// POST /social/conversations/{id}/unpin
+/// Unpins the conversation for the current user. Unpinning a conversation that is not pinned does nothing.
+pub(super) async fn unpin_conversation(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(conversation_id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let user_id = user.id();
+    let mut conn = state.pool.get().await?;
+    unpin(&mut conn, conversation_id, user_id).await?;
+    state
+        .social_events
+        .publish([user_id], SocialResource::Conversations);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// How many conversations one user can pin.
+const MAX_PINNED_CONVERSATIONS: usize = 5;
+
+/// Allows one more pin for a user who has `pinned_count` pinned conversations, or rejects it with 409.
+fn ensure_pin_allowed(pinned_count: usize) -> ApiResult<()> {
+    if pinned_count >= MAX_PINNED_CONVERSATIONS {
+        return Err(ApiError::conflict(format!(
+            "You can pin up to {MAX_PINNED_CONVERSATIONS} chats"
+        )));
+    }
+    Ok(())
+}
+
 fn conversation_not_found() -> ApiError {
     ApiError::not_found("Conversation not found")
 }
@@ -439,4 +517,24 @@ async fn find_direct_conversation(
         .first(conn)
         .await
         .optional()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    use super::ensure_pin_allowed;
+
+    #[test]
+    fn allows_five_pinned_conversations_and_rejects_a_sixth() {
+        for pinned in 0..5 {
+            assert!(
+                ensure_pin_allowed(pinned).is_ok(),
+                "pin with {pinned} pinned"
+            );
+        }
+        let rejected = ensure_pin_allowed(5).unwrap_err().into_response();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert!(ensure_pin_allowed(6).is_err());
+    }
 }
