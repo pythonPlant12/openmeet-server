@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::Utc;
-use diesel::{prelude::*, sql_query, sql_types::Uuid as SqlUuid};
+use diesel::{deserialize::QueryableByName, prelude::*, sql_query, sql_types::Uuid as SqlUuid};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
@@ -14,8 +14,9 @@ use super::{
         DirectMessageRequestResponse, OpenDirectConversationResponse, RespondToDirectMessageRequest,
     },
     services::{
-        ConversationKind, ConversationResponse, authorize_conversation_access,
-        conversation_response, mark_read, unpin, user_conversations,
+        ConversationKind, ConversationResponse, authorize_conversation_read,
+        authorize_listed_conversation, conversation_response, mark_read, other_participants, unpin,
+        user_conversation, user_conversations,
     },
 };
 use crate::{
@@ -39,6 +40,19 @@ pub(super) async fn list_conversations(
 ) -> ApiResult<Json<Vec<ConversationResponse>>> {
     let mut conn = state.pool.get().await?;
     Ok(Json(user_conversations(&mut conn, user.id()).await?))
+}
+
+// GET /social/conversations/{id}
+/// One conversation with the user's unread count, also a meeting chat, which the list never shows.
+pub(super) async fn get_conversation(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(conversation_id): Path<Uuid>,
+) -> ApiResult<Json<ConversationResponse>> {
+    let mut conn = state.pool.get().await?;
+    Ok(Json(
+        user_conversation(&mut conn, conversation_id, user.id()).await?,
+    ))
 }
 
 // DELETE /social/conversations/{id}
@@ -291,23 +305,82 @@ pub(super) async fn mark_conversation_read(
 ) -> ApiResult<StatusCode> {
     let user_id = user.id();
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_conversation_read(&mut conn, conversation_id, user_id).await?;
     let latest_sequence: Option<i64> = conversation_messages::table
         .filter(conversation_messages::conversation_id.eq(conversation_id))
         .select(diesel::dsl::max(conversation_messages::sequence))
         .first(&mut conn)
         .await?;
-    mark_read(
+    let advanced = mark_read(
         &mut conn,
         conversation_id,
         user_id,
         latest_sequence.unwrap_or(0),
     )
     .await?;
-    // Other open sessions of the same user refresh their unread badges.
+    // Other open sessions of the same user refresh their unread badges, and the senders their message status.
+    let mut recipients = vec![user_id];
+    if advanced {
+        recipients.extend(other_participants(&mut conn, &[conversation_id], user_id).await?);
+    }
     state
         .social_events
-        .publish([user_id], SocialResource::Conversations);
+        .publish(recipients, SocialResource::Conversations);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(QueryableByName)]
+struct DeliveredConversation {
+    #[diesel(sql_type = SqlUuid)]
+    conversation_id: Uuid,
+}
+
+// POST /social/conversations/delivered
+/// Records that every message so far in the user's conversations reached one of their devices. Clients report
+/// it whenever the `conversations` live update announces a change, and when they connect, so a message sent
+/// while the user was offline turns delivered once they are back. Delivery progress never moves back.
+/// It covers only the groups the user is a member of and their direct conversations, the conversations they
+/// may read; a meeting chat is not in the list and keeps no delivery progress.
+pub(super) async fn mark_conversations_delivered(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> ApiResult<StatusCode> {
+    let user_id = user.id();
+    let mut conn = state.pool.get().await?;
+    let delivered: Vec<DeliveredConversation> = sql_query(
+        "WITH user_conversations AS (
+             SELECT conversation_id FROM conversation_members WHERE user_id = $1
+             UNION
+             SELECT id FROM conversations
+             WHERE kind = 'direct' AND (direct_user_low_id = $1 OR direct_user_high_id = $1)
+         ),
+         latest AS (
+             SELECT messages.conversation_id, MAX(messages.sequence) AS sequence
+             FROM conversation_messages AS messages
+             JOIN user_conversations ON user_conversations.conversation_id = messages.conversation_id
+             GROUP BY messages.conversation_id
+         )
+         INSERT INTO conversation_read_states (conversation_id, user_id, last_delivered_sequence)
+         SELECT conversation_id, $1, sequence FROM latest
+         ON CONFLICT (conversation_id, user_id) DO UPDATE
+         SET last_delivered_sequence = EXCLUDED.last_delivered_sequence
+         WHERE conversation_read_states.last_delivered_sequence < EXCLUDED.last_delivered_sequence
+         RETURNING conversation_id",
+    )
+    .bind::<SqlUuid, _>(user_id)
+    .load(&mut conn)
+    .await?;
+    if !delivered.is_empty() {
+        let conversation_ids = delivered
+            .iter()
+            .map(|conversation| conversation.conversation_id)
+            .collect::<Vec<_>>();
+        // The senders' message status changes.
+        let others = other_participants(&mut conn, &conversation_ids, user_id).await?;
+        state
+            .social_events
+            .publish(others, SocialResource::Conversations);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -321,7 +394,7 @@ pub(super) async fn mark_conversation_unread(
 ) -> ApiResult<StatusCode> {
     let user_id = user.id();
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_listed_conversation(&mut conn, conversation_id, user_id).await?;
     sql_query(
         "INSERT INTO conversation_read_states (conversation_id, user_id, marked_unread)
          VALUES ($1, $2, TRUE)
@@ -348,7 +421,7 @@ pub(super) async fn pin_conversation(
 ) -> ApiResult<StatusCode> {
     let user_id = user.id();
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user_id).await?;
+    authorize_listed_conversation(&mut conn, conversation_id, user_id).await?;
     conn.transaction(async move |conn| -> ApiResult<()> {
         // Locking the user's row makes concurrent pins by the same user wait, so together they cannot pass
         // the limit.

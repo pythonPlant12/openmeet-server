@@ -1,11 +1,14 @@
 //! The recorder fed by the SFU: it turns join and leave events into meeting sessions and participants.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
@@ -26,7 +29,12 @@ enum MeetingEvent {
         participant_id: String,
         at: DateTime<Utc>,
     },
+    /// Answered once every earlier event is applied.
+    Settled(oneshot::Sender<()>),
 }
+
+/// How long [`MeetingRecorder::settled`] waits for a busy or stuck recorder.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Records meeting sessions from SFU join and leave events. One worker applies the events in order, so
 /// signaling never waits for the database and never holds a room lock across a query.
@@ -56,6 +64,16 @@ impl MeetingRecorder {
             display_name: display_name.to_string(),
             at: Utc::now(),
         });
+    }
+
+    /// Waits until every join and leave reported before this call is recorded, or a short timeout passes. A
+    /// request that checks who is in a room calls it first, so a person who has just joined finds themselves
+    /// there.
+    pub async fn settled(&self) {
+        let (sender, receiver) = oneshot::channel();
+        if self.sender.send(MeetingEvent::Settled(sender)).is_ok() {
+            let _ = tokio::time::timeout(SETTLE_TIMEOUT, receiver).await;
+        }
     }
 
     /// Safe to call for connections that never joined a room; the worker ignores unknown IDs.
@@ -112,6 +130,10 @@ async fn run_recorder(
             }
             MeetingEvent::Left { participant_id, at } => {
                 record_leave(&pool, &social_events, &mut live, &participant_id, at).await
+            }
+            MeetingEvent::Settled(done) => {
+                let _ = done.send(());
+                Ok(())
             }
         };
         if let Err(error) = result {

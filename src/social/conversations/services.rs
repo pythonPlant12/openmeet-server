@@ -1,6 +1,7 @@
 //! What other features use from conversations: the conversation JSON, which groups and group invitations
 //! answer with too, group avatar URLs, the access check for a conversation's messages and media, read
-//! progress, and every write that groups, messages, and account deletion make to the conversation tables.
+//! progress, meeting chats, and every write that groups, messages, meetings, and account deletion make to
+//! the conversation tables.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,17 +21,22 @@ use super::models::{Conversation, ConversationMember, NewConversation, NewConver
 use crate::{
     auth::models::DELETED_USER_ID,
     common::{ApiError, ApiResult},
-    rooms::calls::services::{LiveCallResponse, live_calls_for_conversations},
+    rooms::{
+        calls::services::{LiveCallResponse, live_calls_for_conversations},
+        meetings::services::authorize_meeting_chat,
+    },
     schema::{conversation_hidden_states, conversation_members, conversation_pins, conversations},
     social::groups::services::GroupAccessPolicy,
 };
 
-/// A conversation is a group or a direct conversation, stored in `conversations.kind`.
+/// A conversation is a group, a direct conversation, or a meeting chat, stored in `conversations.kind`. A
+/// meeting chat belongs to one meeting room and never appears in the conversations list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ConversationKind {
     Group,
     Direct,
+    Meeting,
 }
 
 impl ConversationKind {
@@ -38,6 +44,7 @@ impl ConversationKind {
         match value {
             "group" => Some(Self::Group),
             "direct" => Some(Self::Direct),
+            "meeting" => Some(Self::Meeting),
             _ => None,
         }
     }
@@ -92,7 +99,7 @@ pub(crate) fn conversation_response(
         None => None,
     };
     let other_user_id = match kind {
-        ConversationKind::Group => None,
+        ConversationKind::Group | ConversationKind::Meeting => None,
         ConversationKind::Direct => match (
             conversation.direct_user_low_id,
             conversation.direct_user_high_id,
@@ -192,6 +199,49 @@ pub(crate) async fn user_conversations(
             )
         })
         .collect::<ApiResult<Vec<_>>>()?;
+    fill_user_state(conn, user_id, &mut response).await?;
+    // `None` orders before `Some`, so descending puts pinned conversations first.
+    response.sort_by(|left, right| {
+        right
+            .pinned_at
+            .cmp(&left.pinned_at)
+            .then(right.updated_at.cmp(&left.updated_at))
+    });
+    Ok(response)
+}
+
+/// One conversation as [`user_conversations`] shows it, also a meeting chat, which is never listed. Fails
+/// with 404 for an unknown conversation and 403 when the user may not read it.
+pub(crate) async fn user_conversation(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<ConversationResponse> {
+    authorize_conversation_read(conn, conversation_id, user_id).await?;
+    let conversation: Conversation = conversations::table
+        .find(conversation_id)
+        .select(Conversation::as_select())
+        .first(conn)
+        .await?;
+    let role = conversation_members::table
+        .filter(conversation_members::conversation_id.eq(conversation_id))
+        .filter(conversation_members::user_id.eq(user_id))
+        .select(conversation_members::role)
+        .first::<String>(conn)
+        .await
+        .optional()?;
+    let mut response = [conversation_response(&conversation, user_id, role)?];
+    fill_user_state(conn, user_id, &mut response).await?;
+    let [response] = response;
+    Ok(response)
+}
+
+/// Fills in the user's message counts, pins, and the live calls of the conversations.
+async fn fill_user_state(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    response: &mut [ConversationResponse],
+) -> ApiResult<()> {
     let conversation_ids = response
         .iter()
         .map(|conversation| conversation.id)
@@ -208,7 +258,7 @@ pub(crate) async fn user_conversations(
         .await?
         .into_iter()
         .collect();
-    for conversation in &mut response {
+    for conversation in response.iter_mut() {
         let counts = message_counts.get(&conversation.id);
         conversation.message_count = counts.map(|counts| counts.message_count).unwrap_or(0);
         conversation.unread_count = counts.map(|counts| counts.unread_count).unwrap_or(0);
@@ -216,14 +266,7 @@ pub(crate) async fn user_conversations(
         conversation.live_call = live_calls.remove(&conversation.id);
         conversation.pinned_at = pins.get(&conversation.id).copied();
     }
-    // `None` orders before `Some`, so descending puts pinned conversations first.
-    response.sort_by(|left, right| {
-        right
-            .pinned_at
-            .cmp(&left.pinned_at)
-            .then(right.updated_at.cmp(&left.updated_at))
-    });
-    Ok(response)
+    Ok(())
 }
 
 #[derive(QueryableByName)]
@@ -272,13 +315,57 @@ async fn message_counts_for_conversations(
         .collect())
 }
 
-/// Checks that the user may read and write the conversation: a member of a group, or one of the two users
-/// of a direct conversation. Fails with 404 for an unknown conversation and 403 otherwise.
+/// What a person wants to do in a conversation. Groups and direct conversations allow both to the same
+/// people; a meeting chat decides each separately (see `authorize_meeting_chat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConversationAccess {
+    /// Reading messages, attachments, and shared media, and marking them read.
+    Read,
+    /// Everything else: sending, reacting, uploading, and the user's own list settings.
+    Write,
+}
+
+/// Checks that the user may read and write the conversation: a member of a group, one of the two users of
+/// a direct conversation, or someone the meeting chat rules allow. Returns the conversation's kind. Fails
+/// with 404 for an unknown conversation and 403 otherwise.
 pub(crate) async fn authorize_conversation_access(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
     user_id: Uuid,
+) -> ApiResult<ConversationKind> {
+    authorize_conversation(conn, conversation_id, user_id, ConversationAccess::Write).await
+}
+
+/// Like [`authorize_conversation_access`], for reading only.
+pub(crate) async fn authorize_conversation_read(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> ApiResult<ConversationKind> {
+    authorize_conversation(conn, conversation_id, user_id, ConversationAccess::Read).await
+}
+
+/// Like [`authorize_conversation_access`], for the user's own settings of a conversation in their list, such
+/// as pins and segments. A meeting chat is never in the list, so it fails with 400.
+pub(crate) async fn authorize_listed_conversation(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
 ) -> ApiResult<()> {
+    match authorize_conversation_access(conn, conversation_id, user_id).await? {
+        ConversationKind::Meeting => Err(ApiError::bad_request(
+            "A meeting chat is not in the conversations list",
+        )),
+        ConversationKind::Group | ConversationKind::Direct => Ok(()),
+    }
+}
+
+async fn authorize_conversation(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+    access: ConversationAccess,
+) -> ApiResult<ConversationKind> {
     let conversation: Conversation = conversations::table
         .find(conversation_id)
         .select(Conversation::as_select())
@@ -297,7 +384,7 @@ pub(crate) async fn authorize_conversation_access(
                 .optional()?
                 .is_some();
             if is_member {
-                Ok(())
+                Ok(ConversationKind::Group)
             } else {
                 Err(ApiError::forbidden("Conversation access denied"))
             }
@@ -306,38 +393,223 @@ pub(crate) async fn authorize_conversation_access(
             if conversation.direct_user_low_id == Some(user_id)
                 || conversation.direct_user_high_id == Some(user_id) =>
         {
-            Ok(())
+            Ok(ConversationKind::Direct)
         }
         Some(ConversationKind::Direct) => Err(ApiError::forbidden("Conversation access denied")),
+        Some(ConversationKind::Meeting) => {
+            let room_id = conversation
+                .meeting_room_id
+                .as_deref()
+                .ok_or_else(|| ApiError::internal("meeting chat without a room"))?;
+            authorize_meeting_chat(conn, room_id, user_id, access).await?;
+            Ok(ConversationKind::Meeting)
+        }
         None => Err(ApiError::internal("invalid conversation kind")),
     }
 }
 
-/// Advances the user's read progress to `latest_sequence` and clears their unread flag. Read progress
-/// never moves back. The caller has authorized access to the conversation.
+/// The meeting chat of the room, created by `creator_id` if the room has none yet. Every session of the room
+/// reuses it. The caller has authorized the user with `authorize_meeting_chat` and checked that the room is
+/// a meeting, not a call.
+pub(crate) async fn meeting_chat(
+    conn: &mut AsyncPgConnection,
+    room_id: &str,
+    creator_id: Uuid,
+) -> QueryResult<Conversation> {
+    diesel::insert_into(conversations::table)
+        .values((
+            conversations::kind.eq("meeting"),
+            conversations::creator_id.eq(creator_id),
+            conversations::meeting_room_id.eq(room_id),
+        ))
+        .on_conflict(conversations::meeting_room_id)
+        .do_nothing()
+        .execute(conn)
+        .await?;
+    conversations::table
+        .filter(conversations::meeting_room_id.eq(room_id))
+        .select(Conversation::as_select())
+        .first(conn)
+        .await
+}
+
+/// Advances the user's read progress to `latest_sequence` and clears their unread flag. A read message has also
+/// reached the user's device, so delivery progress rises with it. Neither ever moves back. Returns whether
+/// either rose, so the caller can tell the other participants. The caller has authorized access to the
+/// conversation.
 pub(crate) async fn mark_read(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
     user_id: Uuid,
     latest_sequence: i64,
-) -> QueryResult<()> {
-    sql_query(
-        "INSERT INTO conversation_read_states (conversation_id, user_id, last_read_sequence)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (conversation_id, user_id) DO UPDATE
-         SET last_read_sequence = GREATEST(
-                 conversation_read_states.last_read_sequence,
-                 EXCLUDED.last_read_sequence
-             ),
-             marked_unread = FALSE,
-             updated_at = NOW()",
+) -> QueryResult<bool> {
+    // Both CTEs read the same snapshot, so `previous` holds the progress from before the upsert.
+    let progress: ProgressChange = sql_query(
+        "WITH previous AS (
+             SELECT last_read_sequence, last_delivered_sequence
+             FROM conversation_read_states
+             WHERE conversation_id = $1 AND user_id = $2
+         ),
+         saved AS (
+             INSERT INTO conversation_read_states
+                 (conversation_id, user_id, last_read_sequence, last_delivered_sequence)
+             VALUES ($1, $2, $3, $3)
+             ON CONFLICT (conversation_id, user_id) DO UPDATE
+             SET last_read_sequence = GREATEST(
+                     conversation_read_states.last_read_sequence,
+                     EXCLUDED.last_read_sequence
+                 ),
+                 last_delivered_sequence = GREATEST(
+                     conversation_read_states.last_delivered_sequence,
+                     EXCLUDED.last_read_sequence
+                 ),
+                 marked_unread = FALSE,
+                 updated_at = NOW()
+             RETURNING last_read_sequence, last_delivered_sequence
+         )
+         SELECT (saved.last_read_sequence > COALESCE((SELECT last_read_sequence FROM previous), 0)
+                 OR saved.last_delivered_sequence
+                     > COALESCE((SELECT last_delivered_sequence FROM previous), 0)) AS advanced
+         FROM saved",
     )
     .bind::<SqlUuid, _>(conversation_id)
     .bind::<SqlUuid, _>(user_id)
     .bind::<BigInt, _>(latest_sequence)
+    .get_result(conn)
+    .await?;
+    Ok(progress.advanced)
+}
+
+/// Raises the user's delivery progress to `sequence`, such as for a message they sent themselves. It never moves
+/// back. The caller has authorized access to the conversation.
+pub(crate) async fn mark_delivered(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+    sequence: i64,
+) -> QueryResult<()> {
+    sql_query(
+        "INSERT INTO conversation_read_states (conversation_id, user_id, last_delivered_sequence)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (conversation_id, user_id) DO UPDATE
+         SET last_delivered_sequence = GREATEST(
+                 conversation_read_states.last_delivered_sequence,
+                 EXCLUDED.last_delivered_sequence
+             )",
+    )
+    .bind::<SqlUuid, _>(conversation_id)
+    .bind::<SqlUuid, _>(user_id)
+    .bind::<BigInt, _>(sequence)
     .execute(conn)
     .await?;
     Ok(())
+}
+
+#[derive(QueryableByName)]
+struct ProgressChange {
+    #[diesel(sql_type = Bool)]
+    advanced: bool,
+}
+
+/// How far one participant has got in a conversation: the highest sequence that reached one of their devices
+/// and the highest one they read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, QueryableByName)]
+pub(crate) struct ParticipantProgress {
+    #[diesel(sql_type = BigInt)]
+    pub(crate) delivered: i64,
+    #[diesel(sql_type = BigInt)]
+    pub(crate) read: i64,
+}
+
+/// The sequences through which every other participant has received and read messages. A sender's message is
+/// delivered when its sequence is at most `delivered_through_sequence`, and read when it is at most
+/// `read_through_sequence`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageReceipts {
+    pub(crate) delivered_through_sequence: i64,
+    pub(crate) read_through_sequence: i64,
+}
+
+/// Aggregates the progress of the participants a message went to: it is delivered or read only once all of
+/// them have received or read it. With nobody else, nothing is delivered or read.
+pub(crate) fn message_receipts(others: &[ParticipantProgress]) -> MessageReceipts {
+    MessageReceipts {
+        delivered_through_sequence: others
+            .iter()
+            .map(|progress| progress.delivered.max(progress.read))
+            .min()
+            .unwrap_or(0),
+        read_through_sequence: others
+            .iter()
+            .map(|progress| progress.read)
+            .min()
+            .unwrap_or(0),
+    }
+}
+
+/// The receipts of the conversation as `viewer_id` sees them: the progress of every participant except them.
+pub(crate) async fn conversation_receipts(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    viewer_id: Uuid,
+) -> QueryResult<MessageReceipts> {
+    let others: Vec<ParticipantProgress> = sql_query(
+        "WITH participants AS (
+             SELECT user_id FROM conversation_members WHERE conversation_id = $1
+             UNION
+             SELECT direct_user_low_id FROM conversations WHERE id = $1 AND kind = 'direct'
+             UNION
+             SELECT direct_user_high_id FROM conversations WHERE id = $1 AND kind = 'direct'
+         )
+         SELECT COALESCE(reads.last_delivered_sequence, 0) AS delivered,
+                COALESCE(reads.last_read_sequence, 0) AS read
+         FROM participants
+         LEFT JOIN conversation_read_states AS reads
+           ON reads.conversation_id = $1 AND reads.user_id = participants.user_id
+         WHERE participants.user_id IS NOT NULL AND participants.user_id <> $2",
+    )
+    .bind::<SqlUuid, _>(conversation_id)
+    .bind::<SqlUuid, _>(viewer_id)
+    .load(conn)
+    .await?;
+    Ok(message_receipts(&others))
+}
+
+#[derive(QueryableByName)]
+struct Participant {
+    #[diesel(sql_type = SqlUuid)]
+    user_id: Uuid,
+}
+
+/// Everyone in any of the conversations except `excluded_user_id`: the two users of a direct conversation and
+/// a group's members, each once.
+pub(crate) async fn other_participants(
+    conn: &mut AsyncPgConnection,
+    conversation_ids: &[Uuid],
+    excluded_user_id: Uuid,
+) -> QueryResult<Vec<Uuid>> {
+    if conversation_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let participants: Vec<Participant> = sql_query(
+        "SELECT user_id FROM (
+             SELECT user_id FROM conversation_members WHERE conversation_id = ANY($1)
+             UNION
+             SELECT direct_user_low_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
+             UNION
+             SELECT direct_user_high_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
+         ) AS participants
+         WHERE user_id IS NOT NULL AND user_id <> $2",
+    )
+    .bind::<Array<SqlUuid>, _>(conversation_ids.to_vec())
+    .bind::<SqlUuid, _>(excluded_user_id)
+    .load(conn)
+    .await?;
+    Ok(participants
+        .into_iter()
+        .map(|participant| participant.user_id)
+        .collect())
 }
 
 /// Moves the conversation to the top of every list after a new message, and shows it again to the
@@ -682,7 +954,10 @@ mod tests {
     use chrono::{Duration, TimeZone, Utc};
     use uuid::Uuid;
 
-    use super::{group_avatar_url_with_revision, group_successor};
+    use super::{
+        MessageReceipts, ParticipantProgress, group_avatar_url_with_revision, group_successor,
+        message_receipts,
+    };
 
     #[test]
     fn group_avatar_url_changes_revision_without_changing_route() {
@@ -722,5 +997,43 @@ mod tests {
         let with_early = vec![members[0].clone(), members[1].clone(), members[3].clone()];
         assert_eq!(group_successor(&with_early, owner), Some(early));
         assert_eq!(group_successor(&members[..1], owner), None);
+    }
+
+    #[test]
+    fn a_message_counts_as_delivered_and_read_only_through_the_slowest_other_participant() {
+        let progress = |delivered, read| ParticipantProgress { delivered, read };
+
+        // A direct conversation: the one other person.
+        assert_eq!(
+            message_receipts(&[progress(12, 7)]),
+            MessageReceipts {
+                delivered_through_sequence: 12,
+                read_through_sequence: 7,
+            }
+        );
+        // A group: the member furthest behind decides each sequence on its own.
+        assert_eq!(
+            message_receipts(&[progress(20, 18), progress(15, 15), progress(30, 9)]),
+            MessageReceipts {
+                delivered_through_sequence: 15,
+                read_through_sequence: 9,
+            }
+        );
+        // Reading a message means it reached the device, even when no delivery was recorded.
+        assert_eq!(
+            message_receipts(&[progress(0, 11), progress(14, 3)]),
+            MessageReceipts {
+                delivered_through_sequence: 11,
+                read_through_sequence: 3,
+            }
+        );
+        // Nobody else in the conversation: nothing has been delivered or read.
+        assert_eq!(
+            message_receipts(&[]),
+            MessageReceipts {
+                delivered_through_sequence: 0,
+                read_through_sequence: 0,
+            }
+        );
     }
 }

@@ -561,6 +561,10 @@ async fn snapshot_participants(
                 Err(ApiError::forbidden("Conversation access denied"))
             }
         }
+        // A meeting already has its room, so its chat starts no call.
+        Some(ConversationKind::Meeting) => {
+            Err(ApiError::bad_request("A meeting chat cannot start a call"))
+        }
         None => Err(ApiError::internal("invalid conversation kind")),
     }
 }
