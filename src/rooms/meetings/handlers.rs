@@ -77,8 +77,8 @@ pub(super) async fn create_meeting_room(
 }
 
 // POST /social/meeting-rooms/{room_id}/chat
-/// The meeting chat of the room the user is in, created on first use. Its messages go through the
-/// conversation routes.
+/// The meeting chat of the room, created on first use, for people in the room and, read-only, for people who
+/// joined it before (meeting history). Its messages go through the conversation routes, which check access.
 pub(super) async fn open_meeting_chat(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -99,7 +99,7 @@ pub(super) async fn open_meeting_chat(
             "A call uses the chat of its conversation",
         ));
     }
-    authorize_meeting_chat(&mut conn, &room_id, user_id, ConversationAccess::Write).await?;
+    authorize_meeting_chat(&mut conn, &room_id, user_id, ConversationAccess::Read).await?;
     let chat = meeting_chat(&mut conn, &room_id, user_id).await?;
     Ok(Json(user_conversation(&mut conn, chat.id, user_id).await?))
 }
