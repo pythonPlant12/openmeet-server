@@ -35,9 +35,20 @@ pub(super) struct FriendRequestItem {
     pub(super) created_at: DateTime<Utc>,
 }
 
+/// A friend request the viewer sent that waits for an answer. It names the addressee by ID only: the
+/// viewer may not know their email, and their presence stays hidden until they accept.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OutgoingFriendRequest {
+    pub(super) id: Uuid,
+    pub(super) user_id: Uuid,
+    pub(super) created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct FriendsResponse {
     pub(super) friends: Vec<FriendSummary>,
     pub(super) incoming_requests: Vec<FriendRequestItem>,
+    pub(super) outgoing_requests: Vec<OutgoingFriendRequest>,
 }
