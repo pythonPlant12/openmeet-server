@@ -28,6 +28,18 @@ pub(super) enum ProfileRelationship {
     None,
 }
 
+/// The viewer's friendship with the profile's person. Always `none` on the viewer's own profile.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum FriendshipStatus {
+    None,
+    /// The viewer sent a friend request that waits for an answer.
+    RequestSent,
+    /// The person sent the viewer a friend request that waits for an answer.
+    RequestReceived,
+    Friends,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UserProfile {
@@ -42,6 +54,7 @@ pub(super) struct UserProfile {
     pub(super) last_seen_at: Option<DateTime<Utc>>,
     pub(super) is_online: bool,
     pub(super) relationship: ProfileRelationship,
+    pub(super) friendship: FriendshipStatus,
 }
 
 #[derive(Debug, Deserialize)]
