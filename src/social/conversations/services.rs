@@ -433,31 +433,183 @@ pub(crate) async fn meeting_chat(
         .await
 }
 
-/// Advances the user's read progress to `latest_sequence` and clears their unread flag. Read progress
-/// never moves back. The caller has authorized access to the conversation.
+/// Advances the user's read progress to `latest_sequence` and clears their unread flag. A read message has also
+/// reached the user's device, so delivery progress rises with it. Neither ever moves back. Returns whether
+/// either rose, so the caller can tell the other participants. The caller has authorized access to the
+/// conversation.
 pub(crate) async fn mark_read(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
     user_id: Uuid,
     latest_sequence: i64,
-) -> QueryResult<()> {
-    sql_query(
-        "INSERT INTO conversation_read_states (conversation_id, user_id, last_read_sequence)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (conversation_id, user_id) DO UPDATE
-         SET last_read_sequence = GREATEST(
-                 conversation_read_states.last_read_sequence,
-                 EXCLUDED.last_read_sequence
-             ),
-             marked_unread = FALSE,
-             updated_at = NOW()",
+) -> QueryResult<bool> {
+    // Both CTEs read the same snapshot, so `previous` holds the progress from before the upsert.
+    let progress: ProgressChange = sql_query(
+        "WITH previous AS (
+             SELECT last_read_sequence, last_delivered_sequence
+             FROM conversation_read_states
+             WHERE conversation_id = $1 AND user_id = $2
+         ),
+         saved AS (
+             INSERT INTO conversation_read_states
+                 (conversation_id, user_id, last_read_sequence, last_delivered_sequence)
+             VALUES ($1, $2, $3, $3)
+             ON CONFLICT (conversation_id, user_id) DO UPDATE
+             SET last_read_sequence = GREATEST(
+                     conversation_read_states.last_read_sequence,
+                     EXCLUDED.last_read_sequence
+                 ),
+                 last_delivered_sequence = GREATEST(
+                     conversation_read_states.last_delivered_sequence,
+                     EXCLUDED.last_read_sequence
+                 ),
+                 marked_unread = FALSE,
+                 updated_at = NOW()
+             RETURNING last_read_sequence, last_delivered_sequence
+         )
+         SELECT (saved.last_read_sequence > COALESCE((SELECT last_read_sequence FROM previous), 0)
+                 OR saved.last_delivered_sequence
+                     > COALESCE((SELECT last_delivered_sequence FROM previous), 0)) AS advanced
+         FROM saved",
     )
     .bind::<SqlUuid, _>(conversation_id)
     .bind::<SqlUuid, _>(user_id)
     .bind::<BigInt, _>(latest_sequence)
+    .get_result(conn)
+    .await?;
+    Ok(progress.advanced)
+}
+
+/// Raises the user's delivery progress to `sequence`, such as for a message they sent themselves. It never moves
+/// back. The caller has authorized access to the conversation.
+pub(crate) async fn mark_delivered(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+    sequence: i64,
+) -> QueryResult<()> {
+    sql_query(
+        "INSERT INTO conversation_read_states (conversation_id, user_id, last_delivered_sequence)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (conversation_id, user_id) DO UPDATE
+         SET last_delivered_sequence = GREATEST(
+                 conversation_read_states.last_delivered_sequence,
+                 EXCLUDED.last_delivered_sequence
+             )",
+    )
+    .bind::<SqlUuid, _>(conversation_id)
+    .bind::<SqlUuid, _>(user_id)
+    .bind::<BigInt, _>(sequence)
     .execute(conn)
     .await?;
     Ok(())
+}
+
+#[derive(QueryableByName)]
+struct ProgressChange {
+    #[diesel(sql_type = Bool)]
+    advanced: bool,
+}
+
+/// How far one participant has got in a conversation: the highest sequence that reached one of their devices
+/// and the highest one they read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, QueryableByName)]
+pub(crate) struct ParticipantProgress {
+    #[diesel(sql_type = BigInt)]
+    pub(crate) delivered: i64,
+    #[diesel(sql_type = BigInt)]
+    pub(crate) read: i64,
+}
+
+/// The sequences through which every other participant has received and read messages. A sender's message is
+/// delivered when its sequence is at most `delivered_through_sequence`, and read when it is at most
+/// `read_through_sequence`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageReceipts {
+    pub(crate) delivered_through_sequence: i64,
+    pub(crate) read_through_sequence: i64,
+}
+
+/// Aggregates the progress of the participants a message went to: it is delivered or read only once all of
+/// them have received or read it. With nobody else, nothing is delivered or read.
+pub(crate) fn message_receipts(others: &[ParticipantProgress]) -> MessageReceipts {
+    MessageReceipts {
+        delivered_through_sequence: others
+            .iter()
+            .map(|progress| progress.delivered.max(progress.read))
+            .min()
+            .unwrap_or(0),
+        read_through_sequence: others
+            .iter()
+            .map(|progress| progress.read)
+            .min()
+            .unwrap_or(0),
+    }
+}
+
+/// The receipts of the conversation as `viewer_id` sees them: the progress of every participant except them.
+pub(crate) async fn conversation_receipts(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    viewer_id: Uuid,
+) -> QueryResult<MessageReceipts> {
+    let others: Vec<ParticipantProgress> = sql_query(
+        "WITH participants AS (
+             SELECT user_id FROM conversation_members WHERE conversation_id = $1
+             UNION
+             SELECT direct_user_low_id FROM conversations WHERE id = $1 AND kind = 'direct'
+             UNION
+             SELECT direct_user_high_id FROM conversations WHERE id = $1 AND kind = 'direct'
+         )
+         SELECT COALESCE(reads.last_delivered_sequence, 0) AS delivered,
+                COALESCE(reads.last_read_sequence, 0) AS read
+         FROM participants
+         LEFT JOIN conversation_read_states AS reads
+           ON reads.conversation_id = $1 AND reads.user_id = participants.user_id
+         WHERE participants.user_id IS NOT NULL AND participants.user_id <> $2",
+    )
+    .bind::<SqlUuid, _>(conversation_id)
+    .bind::<SqlUuid, _>(viewer_id)
+    .load(conn)
+    .await?;
+    Ok(message_receipts(&others))
+}
+
+#[derive(QueryableByName)]
+struct Participant {
+    #[diesel(sql_type = SqlUuid)]
+    user_id: Uuid,
+}
+
+/// Everyone in any of the conversations except `excluded_user_id`: the two users of a direct conversation and
+/// a group's members, each once.
+pub(crate) async fn other_participants(
+    conn: &mut AsyncPgConnection,
+    conversation_ids: &[Uuid],
+    excluded_user_id: Uuid,
+) -> QueryResult<Vec<Uuid>> {
+    if conversation_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let participants: Vec<Participant> = sql_query(
+        "SELECT user_id FROM (
+             SELECT user_id FROM conversation_members WHERE conversation_id = ANY($1)
+             UNION
+             SELECT direct_user_low_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
+             UNION
+             SELECT direct_user_high_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
+         ) AS participants
+         WHERE user_id IS NOT NULL AND user_id <> $2",
+    )
+    .bind::<Array<SqlUuid>, _>(conversation_ids.to_vec())
+    .bind::<SqlUuid, _>(excluded_user_id)
+    .load(conn)
+    .await?;
+    Ok(participants
+        .into_iter()
+        .map(|participant| participant.user_id)
+        .collect())
 }
 
 /// Moves the conversation to the top of every list after a new message, and shows it again to the
@@ -802,7 +954,10 @@ mod tests {
     use chrono::{Duration, TimeZone, Utc};
     use uuid::Uuid;
 
-    use super::{group_avatar_url_with_revision, group_successor};
+    use super::{
+        MessageReceipts, ParticipantProgress, group_avatar_url_with_revision, group_successor,
+        message_receipts,
+    };
 
     #[test]
     fn group_avatar_url_changes_revision_without_changing_route() {
@@ -842,5 +997,43 @@ mod tests {
         let with_early = vec![members[0].clone(), members[1].clone(), members[3].clone()];
         assert_eq!(group_successor(&with_early, owner), Some(early));
         assert_eq!(group_successor(&members[..1], owner), None);
+    }
+
+    #[test]
+    fn a_message_counts_as_delivered_and_read_only_through_the_slowest_other_participant() {
+        let progress = |delivered, read| ParticipantProgress { delivered, read };
+
+        // A direct conversation: the one other person.
+        assert_eq!(
+            message_receipts(&[progress(12, 7)]),
+            MessageReceipts {
+                delivered_through_sequence: 12,
+                read_through_sequence: 7,
+            }
+        );
+        // A group: the member furthest behind decides each sequence on its own.
+        assert_eq!(
+            message_receipts(&[progress(20, 18), progress(15, 15), progress(30, 9)]),
+            MessageReceipts {
+                delivered_through_sequence: 15,
+                read_through_sequence: 9,
+            }
+        );
+        // Reading a message means it reached the device, even when no delivery was recorded.
+        assert_eq!(
+            message_receipts(&[progress(0, 11), progress(14, 3)]),
+            MessageReceipts {
+                delivered_through_sequence: 11,
+                read_through_sequence: 3,
+            }
+        );
+        // Nobody else in the conversation: nothing has been delivered or read.
+        assert_eq!(
+            message_receipts(&[]),
+            MessageReceipts {
+                delivered_through_sequence: 0,
+                read_through_sequence: 0,
+            }
+        );
     }
 }
