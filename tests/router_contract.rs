@@ -186,6 +186,7 @@ fn signed_in_routes() -> Vec<Route> {
         post(format!("/social/friends/{id}/accept"), "{}"),
         get("/social/users?query=ada"),
         get(format!("/social/users/{id}/profile")),
+        get("/social/users/by-nickname/ada/profile"),
         get(format!("/social/users/{id}/avatar")),
         get("/social/me/profile"),
         patch("/social/me/profile", "{}"),
@@ -707,6 +708,7 @@ async fn database_failures_return_the_shared_500_body() {
         delete(format!("/admin/users/{id}")),
         get("/social/users?query=ada"),
         get(format!("/social/users/{id}/profile")),
+        get("/social/users/by-nickname/ada/profile"),
         get(format!("/social/users/{id}/avatar")),
         get("/social/me/profile"),
         patch("/social/me/profile", "{}"),
@@ -853,6 +855,22 @@ async fn friend_requests_need_an_email_or_a_user_id() {
 }
 
 /// The upload is checked before the database, so a request without an avatar file never reaches it.
+#[tokio::test]
+async fn profiles_by_an_invalid_nickname_are_not_found() {
+    let router = test_router();
+    let token = access_token();
+
+    // A nickname that no account can have is unknown without a database lookup.
+    for path in [
+        "/social/users/by-nickname/ab/profile",
+        "/social/users/by-nickname/not-a-nickname/profile",
+    ] {
+        let response = send(&router, request(&get(path), Some(&token))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body_text(response).await, "User not found", "{path}");
+    }
+}
+
 #[tokio::test]
 async fn avatar_uploads_need_an_avatar_file() {
     let router = test_router();
