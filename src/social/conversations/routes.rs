@@ -7,7 +7,7 @@ use super::{
     handlers::{
         hide_direct_conversation, list_conversations, list_direct_message_requests,
         mark_conversation_read, mark_conversation_unread, open_direct_conversation,
-        respond_to_direct_message_request,
+        pin_conversation, respond_to_direct_message_request, unpin_conversation,
     },
     shared_media,
 };
@@ -25,5 +25,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .merge(shared_media::routes())
         .route("/{id}/read", post(mark_conversation_read))
         .route("/{id}/unread", post(mark_conversation_unread))
+        .route("/{id}/pin", post(pin_conversation))
+        .route("/{id}/unpin", post(unpin_conversation))
         .route("/{id}", delete(hide_direct_conversation))
 }
