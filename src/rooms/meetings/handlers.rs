@@ -78,9 +78,9 @@ pub(super) async fn create_meeting_room(
 }
 
 // POST /social/meeting-rooms/{room_id}/chat
-/// The meeting chat of the room the user or guest is in, created on first use. Its messages go through the
-/// conversation routes. A chat a guest opens first has no account to be its creator, so the deleted-account
-/// placeholder is.
+/// The meeting chat of the room, created on first use, for people in the room (signed-in or guests) and,
+/// read-only, for signed-in people who joined it before (meeting history). Its messages go through the
+/// conversation routes, which check access. A guest may open only the meeting chat of the room they are in.
 pub(super) async fn open_meeting_chat(
     State(state): State<AppState>,
     actor: ChatActor,
@@ -105,7 +105,7 @@ pub(super) async fn open_meeting_chat(
     }
     match &actor {
         ChatActor::User(user) => {
-            authorize_meeting_chat(&mut conn, &room_id, user.id(), ConversationAccess::Write)
+            authorize_meeting_chat(&mut conn, &room_id, user.id(), ConversationAccess::Read)
                 .await?;
             let chat = meeting_chat(&mut conn, &room_id, user.id()).await?;
             Ok(Json(
@@ -113,6 +113,8 @@ pub(super) async fn open_meeting_chat(
             ))
         }
         ChatActor::Guest(guest) => {
+            // A guest has no account. The creator of a meeting chat is only a record, not an owner: access
+            // follows the room, so the deleted-account placeholder stands in.
             let chat = meeting_chat(&mut conn, &room_id, DELETED_USER_ID).await?;
             let last_read_sequence = state.guest_passes.last_read_sequence(guest);
             Ok(Json(
