@@ -223,6 +223,7 @@ fn signed_in_routes() -> Vec<Route> {
             format!("/social/meeting-rooms/{room}/invitations"),
             r#"{"userId":"00000000-0000-0000-0000-000000000001"}"#,
         ),
+        post(format!("/social/meeting-rooms/{room}/chat"), "{}"),
         // Link previews and GIFs.
         get("/social/link-previews?url=https%3A%2F%2Fexample.com"),
         get("/social/link-previews/image?url=https%3A%2F%2Fexample.com"),
@@ -230,6 +231,7 @@ fn signed_in_routes() -> Vec<Route> {
         get("/social/gifs/abc123/image"),
         // Conversations and groups.
         get("/social/conversations"),
+        get(format!("/social/conversations/{id}")),
         get("/social/conversations/groups"),
         post(
             "/social/conversations/groups",
@@ -888,6 +890,7 @@ async fn room_history_routes_refuse_invalid_room_ids() {
     for route in [
         get("/social/meeting-sessions/rooms/bad.room/summary"),
         get("/social/meeting-sessions/rooms/bad.room/presence"),
+        post("/social/meeting-rooms/bad.room/chat", "{}"),
     ] {
         let response = send(&router, request(&route, Some(&token))).await;
         let what = describe(&route);

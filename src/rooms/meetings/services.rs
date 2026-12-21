@@ -1,5 +1,5 @@
-//! Meeting admission, which signaling and the meeting-room handlers share, and the meeting-room queries
-//! and writes other features call.
+//! Meeting admission, which signaling and the meeting-room handlers share, the meeting chat rules, and the
+//! meeting-room queries and writes other features call.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -18,9 +18,14 @@ use uuid::Uuid;
 
 use super::models::MeetingRoom;
 use crate::{
+    common::{ApiError, ApiResult},
     db::DbPool,
+    rooms::history::services::connected_users,
     schema::{meeting_room_invitations, meeting_rooms},
-    social::groups::services::{GroupAccessPolicy, verify_group_password},
+    social::{
+        conversations::services::ConversationAccess,
+        groups::services::{GroupAccessPolicy, verify_group_password},
+    },
 };
 
 /// Wrong passwords allowed per room within the window, so a room password cannot be guessed quickly.
@@ -76,6 +81,37 @@ pub(crate) async fn admit_to_meeting_room(
         return Ok(admission);
     };
     Ok(check_password(&room, password).await)
+}
+
+/// The one place that decides who may use a meeting chat: every check of a meeting chat conversation,
+/// its messages, attachments, and read state comes here. Signed-in people may read and write while they are
+/// connected to the room's live session. Fails with 403 otherwise.
+pub(crate) async fn authorize_meeting_chat(
+    conn: &mut AsyncPgConnection,
+    room_id: &str,
+    user_id: Uuid,
+    access: ConversationAccess,
+) -> ApiResult<()> {
+    let is_connected = connected_users(conn, room_id).await?.contains(&user_id);
+    if meeting_chat_allows(access, is_connected) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("Join the meeting to use its chat"))
+    }
+}
+
+/// Who receives the live updates of a meeting chat: the signed-in people connected to the room now.
+pub(crate) async fn meeting_chat_recipients(
+    conn: &mut AsyncPgConnection,
+    room_id: &str,
+) -> QueryResult<Vec<Uuid>> {
+    connected_users(conn, room_id).await
+}
+
+fn meeting_chat_allows(access: ConversationAccess, is_connected: bool) -> bool {
+    match access {
+        ConversationAccess::Read | ConversationAccess::Write => is_connected,
+    }
 }
 
 /// Access policies of the given rooms, for history lists.
@@ -281,9 +317,19 @@ async fn is_invited(
 mod tests {
     use super::{
         MeetingRoomAdmission, admission_without_password, failed_password_attempts,
-        is_valid_room_id,
+        is_valid_room_id, meeting_chat_allows,
     };
-    use crate::social::groups::services::GroupAccessPolicy;
+    use crate::social::{
+        conversations::services::ConversationAccess, groups::services::GroupAccessPolicy,
+    };
+
+    #[test]
+    fn a_meeting_chat_is_open_only_to_people_in_the_room() {
+        for access in [ConversationAccess::Read, ConversationAccess::Write] {
+            assert!(meeting_chat_allows(access, true));
+            assert!(!meeting_chat_allows(access, false));
+        }
+    }
 
     #[test]
     fn validates_room_ids() {
