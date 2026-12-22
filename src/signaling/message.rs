@@ -1,4 +1,27 @@
+use crate::sfu::simulcast::Layer;
 use serde::{Deserialize, Serialize};
+
+/// The video a receiver wants of one participant's camera or screen share: a simulcast layer, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiveLayer {
+    High,
+    Medium,
+    Low,
+    Off,
+}
+
+impl ReceiveLayer {
+    /// The layer to forward; `None` forwards no video.
+    pub fn target(self) -> Option<Layer> {
+        match self {
+            Self::High => Some(Layer::High),
+            Self::Medium => Some(Layer::Medium),
+            Self::Low => Some(Layer::Low),
+            Self::Off => None,
+        }
+    }
+}
 
 /// Messages sent between client and server for WebRTC signaling
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +121,15 @@ pub enum SignalingMessage {
     MutedBy {
         participant_id: String,
         participant_name: String,
+    },
+
+    /// Client chooses the video it receives of another participant's camera or screen share (a screen share is its
+    /// own participant). It changes only this client's forwarding, from the next keyframe of the new layer; audio
+    /// is not affected. The choice lasts until either participant leaves.
+    #[serde(rename_all = "camelCase")]
+    SetReceiveLayer {
+        target_id: String,
+        layer: ReceiveLayer,
     },
 
     /// Server tells the guests in a room that its meeting chat changed, so they reload it. Signed-in people
@@ -202,6 +234,33 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    #[test]
+    fn test_set_receive_layer_names_a_layer_or_off() {
+        for (layer, target) in [
+            ("high", Some(Layer::High)),
+            ("medium", Some(Layer::Medium)),
+            ("low", Some(Layer::Low)),
+            ("off", None),
+        ] {
+            let json =
+                format!(r#"{{"type":"setReceiveLayer","targetId":"peer2","layer":"{layer}"}}"#);
+            let message: SignalingMessage = serde_json::from_str(&json).unwrap();
+            match message {
+                SignalingMessage::SetReceiveLayer { target_id, layer } => {
+                    assert_eq!(target_id, "peer2");
+                    assert_eq!(layer.target(), target);
+                }
+                _ => panic!("Wrong message type"),
+            }
+        }
+        assert!(
+            serde_json::from_str::<SignalingMessage>(
+                r#"{"type":"setReceiveLayer","targetId":"peer2","layer":"auto"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

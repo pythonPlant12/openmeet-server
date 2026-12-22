@@ -1,7 +1,10 @@
 //! Simulcast layer forwarding. A sender publishes each video as several layers (ADR 0003); the SFU forwards one
 //! layer per receiver as a single continuous RTP stream.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use webrtc::rtp::packet::Packet as RtpPacket;
 
 /// One simulcast layer of a published video. Audio and a video sent without simulcast are one `High` layer.
@@ -282,6 +285,47 @@ impl LayerForwarder {
     }
 }
 
+/// The layer each receiver chose for each publisher's video, which that receiver's video writer follows. Only the
+/// receiver's own forwarding changes; until it chooses, it gets the top layer.
+#[derive(Clone, Default)]
+pub struct ReceiveLayers {
+    /// (receiver ID, publisher ID) -> the receiver's choice; `None` is video off.
+    choices: Arc<Mutex<HashMap<(String, String), watch::Sender<Option<Layer>>>>>,
+}
+
+impl ReceiveLayers {
+    /// Follows what `receiver_id` chose for `source_id`'s video. A choice made before the video arrived applies
+    /// at once.
+    pub fn follow(&self, receiver_id: &str, source_id: &str) -> watch::Receiver<Option<Layer>> {
+        self.lock()
+            .entry((receiver_id.to_string(), source_id.to_string()))
+            .or_insert_with(|| watch::channel(Some(Layer::High)).0)
+            .subscribe()
+    }
+
+    pub fn set(&self, receiver_id: &str, source_id: &str, target: Option<Layer>) {
+        self.lock()
+            .entry((receiver_id.to_string(), source_id.to_string()))
+            .or_insert_with(|| watch::channel(Some(Layer::High)).0)
+            .send_if_modified(|current| std::mem::replace(current, target) != target);
+    }
+
+    /// Drops every choice made by or for a participant who left. Their writers stop following.
+    pub fn forget(&self, participant_id: &str) {
+        self.lock().retain(|(receiver_id, source_id), _| {
+            receiver_id != participant_id && source_id != participant_id
+        });
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(String, String), watch::Sender<Option<Layer>>>> {
+        self.choices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// Whether a receiver can start decoding a video at this RTP payload. Audio callers do not ask. A codec this
 /// does not parse can switch at any packet, and the receiver's own keyframe request repairs the picture.
 pub fn is_keyframe(mime_type: &str, payload: &[u8]) -> bool {
@@ -359,6 +403,7 @@ fn h264_keyframe(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
 
     const LOW: u32 = 1;
     const MEDIUM: u32 = 2;
@@ -826,5 +871,58 @@ mod tests {
     #[test]
     fn unknown_codecs_can_switch_at_any_packet() {
         assert!(is_keyframe("video/H265", &[0x02, 0x01]));
+    }
+
+    #[test]
+    fn a_receivers_choice_reaches_only_its_own_forwarding() {
+        let choices = ReceiveLayers::default();
+        let mut ada = choices.follow("ada", "bob");
+        let mut cy = choices.follow("cy", "bob");
+        assert_eq!(*ada.borrow(), Some(Layer::High));
+
+        choices.set("ada", "bob", Some(Layer::Low));
+
+        assert!(ada.has_changed().unwrap());
+        assert_eq!(*ada.borrow_and_update(), Some(Layer::Low));
+        assert!(!cy.has_changed().unwrap());
+        assert_eq!(*cy.borrow_and_update(), Some(Layer::High));
+        assert_eq!(*choices.follow("ada", "dee").borrow(), Some(Layer::High));
+    }
+
+    #[test]
+    fn video_off_and_back_reach_the_forwarding() {
+        let choices = ReceiveLayers::default();
+        let mut ada = choices.follow("ada", "bob");
+
+        choices.set("ada", "bob", None);
+        assert_eq!(*ada.borrow_and_update(), None);
+        choices.set("ada", "bob", None);
+        assert!(!ada.has_changed().unwrap());
+        choices.set("ada", "bob", Some(Layer::Medium));
+        assert_eq!(*ada.borrow_and_update(), Some(Layer::Medium));
+    }
+
+    #[test]
+    fn a_choice_made_before_the_video_arrives_applies_when_it_does() {
+        let choices = ReceiveLayers::default();
+        choices.set("ada", "bob", Some(Layer::Low));
+
+        assert_eq!(*choices.follow("ada", "bob").borrow(), Some(Layer::Low));
+    }
+
+    #[test]
+    fn a_departed_participants_choices_are_forgotten() {
+        let choices = ReceiveLayers::default();
+        choices.set("ada", "bob", Some(Layer::Low));
+        choices.set("bob", "ada", None);
+        choices.set("cy", "dee", Some(Layer::Medium));
+        let mut following = choices.follow("ada", "bob");
+
+        choices.forget("ada");
+
+        assert!(following.changed().now_or_never().unwrap().is_err());
+        assert_eq!(*choices.follow("ada", "bob").borrow(), Some(Layer::High));
+        assert_eq!(*choices.follow("bob", "ada").borrow(), Some(Layer::High));
+        assert_eq!(*choices.follow("cy", "dee").borrow(), Some(Layer::Medium));
     }
 }
