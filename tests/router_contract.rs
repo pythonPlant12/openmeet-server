@@ -1104,6 +1104,7 @@ fn meeting_chat_routes(conversation_id: Uuid) -> Vec<Route> {
             format!("/social/conversations/{conversation_id}/read"),
             "{}",
         ),
+        post("/social/conversations/delivered", "{}"),
     ]
 }
 

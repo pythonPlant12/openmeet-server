@@ -116,10 +116,7 @@ pub(super) async fn open_meeting_chat(
             // A guest has no account. The creator of a meeting chat is only a record, not an owner: access
             // follows the room, so the deleted-account placeholder stands in.
             let chat = meeting_chat(&mut conn, &room_id, DELETED_USER_ID).await?;
-            let last_read_sequence = state.guest_passes.last_read_sequence(guest);
-            Ok(Json(
-                guest_conversation(&mut conn, chat.id, guest, last_read_sequence).await?,
-            ))
+            Ok(Json(guest_conversation(&mut conn, chat.id, guest).await?))
         }
     }
 }

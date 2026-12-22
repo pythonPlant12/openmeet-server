@@ -19,17 +19,21 @@ use uuid::Uuid;
 
 use super::models::{Conversation, ConversationMember, NewConversation, NewConversationMember};
 use crate::{
+    AppState,
     auth::{ChatActor, guest_passes::MeetingChatGuest, models::DELETED_USER_ID},
     common::{ApiError, ApiResult},
     rooms::{
         calls::services::{LiveCallResponse, live_calls_for_conversations},
-        meetings::services::{authorize_meeting_chat, authorize_meeting_chat_guest},
+        meetings::services::{
+            authorize_meeting_chat, authorize_meeting_chat_guest, meeting_chat_recipients,
+            notify_meeting_chat_guests,
+        },
     },
     schema::{
-        conversation_hidden_states, conversation_members, conversation_messages, conversation_pins,
-        conversations,
+        conversation_guest_read_states, conversation_hidden_states, conversation_members,
+        conversation_messages, conversation_pins, conversations,
     },
-    social::groups::services::GroupAccessPolicy,
+    social::{events::services::SocialResource, groups::services::GroupAccessPolicy},
 };
 
 /// A conversation is a group, a direct conversation, or a meeting chat, stored in `conversations.kind`. A
@@ -407,15 +411,16 @@ async fn authorize_guest_conversation(
     }
 }
 
-/// The meeting chat as a guest sees it, with the messages from others after `last_read_sequence`, the read
-/// progress their pass keeps, as unread. Fails like [`authorize_chat_actor`].
+/// The meeting chat as a guest sees it, with the messages from others after their read progress as unread.
+/// Fails like [`authorize_chat_actor`].
 pub(crate) async fn guest_conversation(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
     guest: &MeetingChatGuest,
-    last_read_sequence: i64,
 ) -> ApiResult<ConversationResponse> {
     let conversation = authorize_guest_conversation(conn, conversation_id, guest).await?;
+    let last_read_sequence =
+        guest_last_read_sequence(conn, conversation_id, guest.guest_id()).await?;
     // Only a direct conversation reads the viewer's ID, and a guest's is always a meeting chat.
     let mut response = conversation_response(&conversation, guest.guest_id(), None)?;
     let messages = conversation_messages::table
@@ -575,6 +580,96 @@ pub(crate) async fn mark_delivered(
     Ok(())
 }
 
+/// How far the guest has read the meeting chat. Guests have no account, so their progress is kept by their
+/// in-room identity, apart from signed-in users' read states.
+pub(crate) async fn guest_last_read_sequence(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    guest_id: Uuid,
+) -> QueryResult<i64> {
+    Ok(conversation_guest_read_states::table
+        .find((conversation_id, guest_id))
+        .select(conversation_guest_read_states::last_read_sequence)
+        .first::<i64>(conn)
+        .await
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// [`mark_read`] for a guest in a meeting chat. The progress outlives the guest's pass, so the senders' message
+/// status keeps the guest's read after they leave. The caller has authorized the guest.
+pub(crate) async fn mark_guest_read(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    guest_id: Uuid,
+    latest_sequence: i64,
+) -> QueryResult<bool> {
+    raise_guest_progress(
+        conn,
+        conversation_id,
+        guest_id,
+        latest_sequence,
+        latest_sequence,
+    )
+    .await
+}
+
+/// Raises a guest's delivery progress in a meeting chat to `sequence`. Returns whether it rose. The caller has
+/// authorized the guest.
+pub(crate) async fn mark_guest_delivered(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    guest_id: Uuid,
+    sequence: i64,
+) -> QueryResult<bool> {
+    raise_guest_progress(conn, conversation_id, guest_id, sequence, 0).await
+}
+
+/// Neither sequence ever moves back, and a read message has also been delivered.
+async fn raise_guest_progress(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    guest_id: Uuid,
+    delivered: i64,
+    read: i64,
+) -> QueryResult<bool> {
+    // Both CTEs read the same snapshot, so `previous` holds the progress from before the upsert.
+    let progress: ProgressChange = sql_query(
+        "WITH previous AS (
+             SELECT last_read_sequence, last_delivered_sequence
+             FROM conversation_guest_read_states
+             WHERE conversation_id = $1 AND guest_id = $2
+         ),
+         saved AS (
+             INSERT INTO conversation_guest_read_states
+                 (conversation_id, guest_id, last_delivered_sequence, last_read_sequence)
+             VALUES ($1, $2, GREATEST($3, $4), $4)
+             ON CONFLICT (conversation_id, guest_id) DO UPDATE
+             SET last_read_sequence = GREATEST(
+                     conversation_guest_read_states.last_read_sequence,
+                     EXCLUDED.last_read_sequence
+                 ),
+                 last_delivered_sequence = GREATEST(
+                     conversation_guest_read_states.last_delivered_sequence,
+                     EXCLUDED.last_delivered_sequence
+                 ),
+                 updated_at = NOW()
+             RETURNING last_read_sequence, last_delivered_sequence
+         )
+         SELECT (saved.last_read_sequence > COALESCE((SELECT last_read_sequence FROM previous), 0)
+                 OR saved.last_delivered_sequence
+                     > COALESCE((SELECT last_delivered_sequence FROM previous), 0)) AS advanced
+         FROM saved",
+    )
+    .bind::<SqlUuid, _>(conversation_id)
+    .bind::<SqlUuid, _>(guest_id)
+    .bind::<BigInt, _>(delivered)
+    .bind::<BigInt, _>(read)
+    .get_result(conn)
+    .await?;
+    Ok(progress.advanced)
+}
+
 #[derive(QueryableByName)]
 struct ProgressChange {
     #[diesel(sql_type = Bool)]
@@ -680,6 +775,42 @@ pub(crate) async fn other_participants(
         .into_iter()
         .map(|participant| participant.user_id)
         .collect())
+}
+
+/// Tells the people who see message status in the conversations that a reader's delivery or read progress
+/// changed, so their ticks update: the other participants of a group or direct conversation, and everyone in a
+/// meeting chat's room, guests over signaling. `reader` is the signed-in user whose progress changed, who is
+/// left out; a guest reader is `None`.
+pub(crate) async fn publish_progress_change(
+    state: &AppState,
+    conn: &mut AsyncPgConnection,
+    conversation_ids: &[Uuid],
+    reader: Option<Uuid>,
+) -> QueryResult<()> {
+    let mut users = match reader {
+        Some(reader) => other_participants(conn, conversation_ids, reader).await?,
+        None => Vec::new(),
+    };
+    let meeting_chats: Vec<(Uuid, Option<String>)> = conversations::table
+        .filter(conversations::id.eq_any(conversation_ids))
+        .filter(conversations::meeting_room_id.is_not_null())
+        .select((conversations::id, conversations::meeting_room_id))
+        .load(conn)
+        .await?;
+    for (conversation_id, room_id) in meeting_chats {
+        let Some(room_id) = room_id else { continue };
+        users.extend(
+            meeting_chat_recipients(conn, &room_id)
+                .await?
+                .into_iter()
+                .filter(|user_id| Some(*user_id) != reader),
+        );
+        notify_meeting_chat_guests(&state.room_repo, &room_id, conversation_id);
+    }
+    state
+        .social_events
+        .publish(users, SocialResource::Conversations);
+    Ok(())
 }
 
 /// Moves the conversation to the top of every list after a new message, and shows it again to the

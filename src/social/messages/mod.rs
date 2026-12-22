@@ -1,11 +1,12 @@
 //! Messages: sending and listing a conversation's messages, replies, and reactions, with attachments and
 //! voice messages as the nested messages/attachments feature. Owns the `conversation_messages`,
-//! `conversation_message_attachments`, and `message_reactions` tables. Shared media reads them, and
-//! account deletion writes them through `services`.
+//! `conversation_message_attachments`, `message_reactions`, and `meeting_message_recipients` tables.
+//! Shared media reads them, and account deletion writes them through `services`.
 
 mod attachments;
 mod handlers;
 pub(crate) mod models;
+mod recipients;
 mod routes;
 mod serializers;
 pub(crate) mod services;
