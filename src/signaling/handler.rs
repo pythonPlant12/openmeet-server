@@ -959,6 +959,8 @@ async fn handle_message(
                                                     Arc::clone(&room.forwarded_tracks);
                                                 let forwarded_senders_ref =
                                                     Arc::clone(&room.forwarded_senders);
+                                                let receive_layers_ref =
+                                                    room.receive_layers.clone();
                                                 let room_lock_for_renego = Arc::clone(&room_lock);
                                                 let session_user_id_for_renego = session_user_id;
 
@@ -1291,6 +1293,7 @@ async fn handle_message(
                                                                     to_id.clone(),
                                                                     track_kind,
                                                                     shutdown_rx_for_late_joiner.clone(),
+                                                                    &receive_layers_ref,
                                                                 );
 
                                                                 // CRITICAL: Send PLI to original sender to request immediate keyframe
@@ -1668,6 +1671,30 @@ async fn handle_message(
                 },
             ) {
                 warn!("Failed to send mute to {}: {}", target_id, e);
+            }
+        }
+
+        SignalingMessage::SetReceiveLayer { target_id, layer } => {
+            let Some(room_id) = current_room_id else {
+                return;
+            };
+            let Some(room_lock) = room_repo.get_room(room_id).await else {
+                return;
+            };
+            let room = room_lock.read().await;
+            if !room.has_active_participant(participant_id, session_user_id) {
+                return;
+            }
+            if room.choose_receive_layer(participant_id, &target_id, layer.target()) {
+                info!(
+                    "{} receives {:?} of {} in room {}",
+                    participant_id, layer, target_id, room_id
+                );
+            } else {
+                warn!(
+                    "Ignored receive layer from {} for {} in room {}",
+                    participant_id, target_id, room_id
+                );
             }
         }
 

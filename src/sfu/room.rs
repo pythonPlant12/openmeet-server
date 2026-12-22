@@ -1,7 +1,7 @@
 use crate::sfu::packet_buffer::RtpPacketBuffer;
 use crate::sfu::participant::ParticipantConnection;
 use crate::sfu::peer_connection::SfuPeerConnection;
-use crate::sfu::simulcast::{Layer, LayerForwarder, LayerPacket, is_keyframe};
+use crate::sfu::simulcast::{Layer, LayerForwarder, LayerPacket, ReceiveLayers, is_keyframe};
 use crate::signaling::message::SignalingMessage;
 use metrics::counter;
 use std::collections::{HashMap, HashSet};
@@ -106,6 +106,8 @@ pub struct Room {
     /// the stale m-sections keep their msid and a rejoin with the same tracks produces duplicate
     /// a=msid lines that browsers reject.
     pub forwarded_senders: ForwardedSenders,
+    /// The video layer each receiver chose for each other participant (ADR 0003).
+    pub receive_layers: ReceiveLayers,
 }
 
 impl Room {
@@ -121,6 +123,7 @@ impl Room {
             pending_negotiated_tracks: Arc::new(RwLock::new(HashMap::new())),
             forwarded_tracks: Arc::new(RwLock::new(HashMap::new())),
             forwarded_senders: Arc::new(RwLock::new(HashMap::new())),
+            receive_layers: ReceiveLayers::default(),
         }
     }
 
@@ -167,6 +170,24 @@ impl Room {
         by_id != target_id
             && person(by_id).is_some()
             && person(target_id).is_some_and(|participant| participant.audio_enabled)
+    }
+
+    /// Sets the video layer `receiver_id` gets of `source_id`, or `None` for no video. Only media the room forwards
+    /// to the receiver can be chosen; returns whether the choice was taken. No WebRTC call runs here: the
+    /// receiver's writer picks the choice up.
+    pub fn choose_receive_layer(
+        &self,
+        receiver_id: &str,
+        source_id: &str,
+        target: Option<Layer>,
+    ) -> bool {
+        let allowed = self.participants.contains_key(receiver_id)
+            && self.participants.contains_key(source_id)
+            && self.should_forward(source_id, receiver_id);
+        if allowed {
+            self.receive_layers.set(receiver_id, source_id, target);
+        }
+        allowed
     }
 
     /// Add a participant to the room
@@ -279,6 +300,7 @@ impl Room {
                 }
             }
             self.retire_senders_from(participant_id).await;
+            self.receive_layers.forget(participant_id);
 
             // Notify all remaining participants
             self.broadcast(SignalingMessage::ParticipantLeft {
@@ -798,6 +820,7 @@ impl Room {
             forwarded_senders: Arc::clone(&self.forwarded_senders),
             pending_negotiated_tracks: Arc::clone(&self.pending_negotiated_tracks),
             negotiated_tracks: Arc::clone(&self.negotiated_tracks),
+            receive_layers: self.receive_layers.clone(),
         }
     }
 
@@ -822,7 +845,8 @@ impl Room {
     }
 
     /// Subscribe a participant to a track's broadcast: spawns the writer that forwards one layer into the
-    /// participant's local track, and the RTCP handler for that forwarding path.
+    /// participant's local track, and the RTCP handler for that forwarding path. A video writer forwards the layer
+    /// the receiver chose in `receive_layers`.
     /// shutdown_rx is used to detect when the receiver disconnects
     pub fn subscribe_new_participant_to_track(
         local_track: Arc<TrackLocalStaticRTP>,
@@ -836,8 +860,12 @@ impl Room {
         to_participant: String,
         track_kind: webrtc::rtp_transceiver::rtp_codec::RTPCodecType,
         mut shutdown_rx: tokio::sync::watch::Receiver<()>,
+        receive_layers: &ReceiveLayers,
     ) {
         let mut packet_rx = packet_broadcaster.subscribe();
+        // Audio has one layer and always plays; only video follows the receiver's choice.
+        let mut target_rx = (track_kind == webrtc::rtp_transceiver::rtp_codec::RTPCodecType::Video)
+            .then(|| receive_layers.follow(&to_participant, &from_participant));
         let from_id = from_participant.clone();
         let to_id = to_participant.clone();
         let kind = track_kind;
@@ -877,6 +905,9 @@ impl Room {
         // Uses select! to also listen for receiver disconnect signal
         tokio::spawn(async move {
             let mut forwarder = LayerForwarder::new(clock_rate);
+            if let Some(target_rx) = target_rx.as_mut() {
+                forwarder.set_target(*target_rx.borrow_and_update());
+            }
             let mut packet_count = 0u64;
             let mut write_error_count = 0u64;
             let exit_reason: &str;
@@ -887,6 +918,18 @@ impl Room {
                     _ = shutdown_rx.changed() => {
                         exit_reason = "receiver disconnected";
                         break;
+                    }
+                    // The receiver chose another layer or video off; the forwarder switches at the next keyframe
+                    changed = Self::target_changed(&mut target_rx) => {
+                        match changed {
+                            Ok(()) => {
+                                let target = target_rx.as_mut().and_then(|rx| *rx.borrow_and_update());
+                                info!("Receive layer {} → {} now {:?}", from_id, to_id, target);
+                                forwarder.set_target(target);
+                            }
+                            // The choice ended with a participant who left; this writer stops with them
+                            Err(_) => target_rx = None,
+                        }
                     }
                     // Receive packet from broadcast channel
                     result = packet_rx.recv() => {
@@ -958,6 +1001,16 @@ impl Room {
                 packet_count, kind, from_id, to_id, exit_reason
             );
         });
+    }
+
+    /// Waits for the receiver's next layer choice; never resolves without one to follow.
+    async fn target_changed(
+        target_rx: &mut Option<tokio::sync::watch::Receiver<Option<Layer>>>,
+    ) -> Result<(), tokio::sync::watch::error::RecvError> {
+        match target_rx {
+            Some(target_rx) => target_rx.changed().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Handle RTCP feedback from receivers and forward PLI/NACK to the original sender
@@ -1179,6 +1232,7 @@ pub struct TrackForwarding {
     forwarded_senders: ForwardedSenders,
     pending_negotiated_tracks: Arc<RwLock<HashMap<String, HashSet<String>>>>,
     negotiated_tracks: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    receive_layers: ReceiveLayers,
 }
 
 impl TrackForwarding {
@@ -1450,6 +1504,7 @@ impl TrackForwarding {
                 to_id,
                 track_kind,
                 shutdown_rx,
+                &self.receive_layers,
             );
         }
     }
@@ -1570,6 +1625,49 @@ mod tests {
         assert!(room.should_forward("alice", "bob"));
         assert_eq!(room.screen_shares_of("alice"), ["alice-screen"]);
         assert!(room.screen_shares_of("bob").is_empty());
+    }
+
+    #[test]
+    fn people_choose_layers_only_for_video_forwarded_to_them() {
+        let mut room = room_with(&["presenter", "viewer"]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut share = Participant::new("share".to_string(), "share".to_string());
+        share.screen_share_of = Some("presenter".to_string());
+        room.participants
+            .insert("share".to_string(), ParticipantConnection::new(share, tx));
+
+        assert!(room.choose_receive_layer("viewer", "presenter", Some(Layer::Low)));
+        assert!(room.choose_receive_layer("viewer", "share", None));
+        assert!(!room.choose_receive_layer("viewer", "viewer", None));
+        assert!(!room.choose_receive_layer("viewer", "nobody", None));
+        assert!(!room.choose_receive_layer("presenter", "share", None));
+        assert!(!room.choose_receive_layer("share", "viewer", None));
+
+        assert_eq!(
+            *room.receive_layers.follow("viewer", "presenter").borrow(),
+            Some(Layer::Low)
+        );
+        assert_eq!(
+            *room.receive_layers.follow("viewer", "share").borrow(),
+            None
+        );
+        assert_eq!(
+            *room.receive_layers.follow("presenter", "viewer").borrow(),
+            Some(Layer::High)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_departed_participants_layer_choices_end_with_them() {
+        let mut room = room_with(&["ada", "bob"]);
+        assert!(room.choose_receive_layer("ada", "bob", Some(Layer::Low)));
+
+        room.remove_participant("ada").await;
+
+        assert_eq!(
+            *room.receive_layers.follow("ada", "bob").borrow(),
+            Some(Layer::High)
+        );
     }
 
     #[test]
