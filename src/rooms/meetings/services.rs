@@ -24,7 +24,7 @@ use crate::{
     db::DbPool,
     rooms::history::services::{connected_users, has_joined},
     schema::{meeting_room_invitations, meeting_rooms},
-    sfu::repository::RoomRepository,
+    sfu::{participant::Participant, repository::RoomRepository},
     signaling::message::SignalingMessage,
     social::{
         conversations::services::ConversationAccess,
@@ -179,6 +179,54 @@ pub(crate) fn notify_meeting_chat_guests(
             }
         }
     });
+}
+
+/// Someone in a meeting room who takes part in its meeting chat: a signed-in user, or a guest by their in-room
+/// identity, the SFU participant ID of their connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MeetingChatPerson {
+    User(Uuid),
+    Guest(Uuid),
+}
+
+/// Who a meeting chat message sent now by `sender` goes to: everyone else in the room. Reads the SFU room,
+/// which knows who is in it at this moment, and holds its lock only to copy the participants.
+pub(crate) async fn meeting_message_recipients(
+    room_repo: &Arc<dyn RoomRepository>,
+    room_id: &str,
+    sender: MeetingChatPerson,
+) -> Vec<MeetingChatPerson> {
+    let Some(room) = room_repo.get_room(room_id).await else {
+        return Vec::new();
+    };
+    let participants = room
+        .read()
+        .await
+        .participants
+        .values()
+        .map(|connection| connection.participant.clone())
+        .collect::<Vec<_>>();
+    recipients_in_room(&participants, sender)
+}
+
+/// Everyone in the room except the sender, each person once: a signed-in user with several connections counts
+/// once, and screen shares are no one.
+fn recipients_in_room(
+    participants: &[Participant],
+    sender: MeetingChatPerson,
+) -> Vec<MeetingChatPerson> {
+    let mut seen = HashSet::new();
+    participants
+        .iter()
+        .filter(|participant| participant.screen_share_of.is_none())
+        .filter_map(|participant| match participant.user_id {
+            Some(user_id) => Some(MeetingChatPerson::User(user_id)),
+            None => Uuid::parse_str(&participant.id)
+                .ok()
+                .map(MeetingChatPerson::Guest),
+        })
+        .filter(|person| *person != sender && seen.insert(*person))
+        .collect()
 }
 
 /// Who receives the live updates of a meeting chat: the signed-in people connected to the room now.
@@ -398,16 +446,67 @@ async fn is_invited(
 #[cfg(test)]
 mod tests {
     use super::{
-        MeetingRoomAdmission, PendingGuestUpdates, admission_without_password,
+        MeetingChatPerson, MeetingRoomAdmission, PendingGuestUpdates, admission_without_password,
         authorize_meeting_chat_guest, failed_password_attempts, is_valid_room_id,
-        meeting_chat_allows,
+        meeting_chat_allows, recipients_in_room,
     };
     use crate::{
         auth::guest_passes::MeetingChatGuest,
+        sfu::participant::Participant,
         social::{
             conversations::services::ConversationAccess, groups::services::GroupAccessPolicy,
         },
     };
+    use uuid::Uuid;
+
+    fn person(id: Uuid, user_id: Option<Uuid>, screen_share_of: Option<Uuid>) -> Participant {
+        let mut participant = Participant::new(id.to_string(), "Someone".to_string());
+        participant.user_id = user_id;
+        participant.screen_share_of = screen_share_of.map(|id| id.to_string());
+        participant
+    }
+
+    #[test]
+    fn a_meeting_chat_message_goes_to_everyone_else_in_the_room() {
+        let (sender, sender_tab, sender_other_tab) =
+            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (presenter, presenter_tab, presenter_screen) =
+            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let guest = Uuid::new_v4();
+        let room = [
+            person(sender_tab, Some(sender), None),
+            person(sender_other_tab, Some(sender), None),
+            person(presenter_tab, Some(presenter), None),
+            person(presenter_screen, Some(presenter), Some(presenter_tab)),
+            person(guest, None, None),
+        ];
+
+        let mut recipients = recipients_in_room(&room, MeetingChatPerson::User(sender));
+        recipients.sort_by_key(|recipient| format!("{recipient:?}"));
+
+        let mut expected = vec![
+            MeetingChatPerson::User(presenter),
+            MeetingChatPerson::Guest(guest),
+        ];
+        expected.sort_by_key(|recipient| format!("{recipient:?}"));
+        assert_eq!(recipients, expected);
+    }
+
+    #[test]
+    fn a_guests_meeting_chat_message_goes_to_everyone_but_that_guest() {
+        let (user, guest, other_guest) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let room = [
+            person(Uuid::new_v4(), Some(user), None),
+            person(guest, None, None),
+            person(other_guest, None, None),
+        ];
+
+        let recipients = recipients_in_room(&room, MeetingChatPerson::Guest(guest));
+
+        assert_eq!(recipients.len(), 2);
+        assert!(recipients.contains(&MeetingChatPerson::User(user)));
+        assert!(recipients.contains(&MeetingChatPerson::Guest(other_guest)));
+    }
 
     #[test]
     fn people_in_the_room_read_and_write_the_meeting_chat() {
