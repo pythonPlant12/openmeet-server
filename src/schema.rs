@@ -38,12 +38,13 @@ diesel::table! {
     conversation_messages (sequence) {
         sequence -> Int8,
         conversation_id -> Uuid,
-        sender_id -> Uuid,
+        sender_id -> Nullable<Uuid>,
         #[max_length = 255]
         sender_name -> Varchar,
         content -> Text,
         created_at -> Timestamptz,
         reply_to_sequence -> Nullable<Int8>,
+        sender_guest_id -> Nullable<Uuid>,
     }
 }
 

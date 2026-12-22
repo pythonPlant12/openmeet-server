@@ -1,5 +1,6 @@
-//! The signed-in user and the signed-in admin, as Axum extractors. Their fields are private and only
-//! `auth` constructs them, so a function that takes one has proof that authentication ran.
+//! The signed-in user, the signed-in admin, and the meeting chat actor (a signed-in user or a connected guest),
+//! as Axum extractors. Their fields are private and only `auth` constructs them, so a function that takes one
+//! has proof that authentication ran.
 //!
 //! List the extractor before the path, query, and body extractors: then a request without a valid token
 //! gets 401 before its inputs are read.
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 use super::{
     JwtConfig,
+    guest_passes::MeetingChatGuest,
     permissions::services::{Permission, user_permissions},
 };
 use crate::{
@@ -62,6 +64,88 @@ impl OptionalFromRequestParts<AppState> for CurrentUser {
             Ok(None)
         }
     }
+}
+
+/// Who uses a meeting chat route: a signed-in user with a valid access token, or a guest whose live guest pass
+/// the request carries as `Authorization: Guest <token>`. Only the routes a meeting chat needs take it:
+/// opening the room's meeting chat, the conversation itself, reading and sending messages, uploading and
+/// downloading attachments, and marking it read. Every other route takes [`CurrentUser`], which rejects the
+/// `Guest` scheme with 401 before it looks at the token.
+///
+/// A guest pass is accepted only while its connection is still in the room. The route still checks that the
+/// conversation is the meeting chat of that room.
+#[derive(Debug, Clone)]
+pub(crate) enum ChatActor {
+    User(CurrentUser),
+    Guest(MeetingChatGuest),
+}
+
+impl ChatActor {
+    /// The signed-in user's ID, or `None` for a guest.
+    pub(crate) fn user_id(&self) -> Option<Uuid> {
+        match self {
+            Self::User(user) => Some(user.id()),
+            Self::Guest(_) => None,
+        }
+    }
+
+    /// Checks again that a guest's pass is live and their connection still in the room, for a write that
+    /// commits after a slow request such as an upload, during which the guest may have left. Fails with 401
+    /// like the extractor. A signed-in user always passes.
+    pub(crate) async fn ensure_still_connected(&self, state: &AppState) -> ApiResult<()> {
+        match self {
+            Self::User(_) => Ok(()),
+            Self::Guest(guest)
+                if state.guest_passes.is_live(guest) && is_in_room(state, guest).await =>
+            {
+                Ok(())
+            }
+            Self::Guest(_) => Err(guest_pass_rejection()),
+        }
+    }
+}
+
+const GUEST_SCHEME: &str = "Guest ";
+
+impl FromRequestParts<AppState> for ChatActor {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> ApiResult<Self> {
+        let guest_token = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|authorization| authorization.strip_prefix(GUEST_SCHEME));
+        let Some(token) = guest_token else {
+            return user_id_from_headers(&state.jwt, &parts.headers)
+                .map(|id| Self::User(CurrentUser::new(id)));
+        };
+        let guest = state
+            .guest_passes
+            .find(token)
+            .ok_or_else(guest_pass_rejection)?;
+        if !is_in_room(state, &guest).await {
+            // The connection left the room without closing, for example when the room was closed.
+            state.guest_passes.revoke(&guest.guest_id().to_string());
+            return Err(guest_pass_rejection());
+        }
+        Ok(Self::Guest(guest))
+    }
+}
+
+fn guest_pass_rejection() -> ApiError {
+    ApiError::unauthorized("Invalid or expired guest pass")
+}
+
+/// Whether the guest's connection is still a participant of their room. The read lock is held only for the
+/// lookup.
+async fn is_in_room(state: &AppState, guest: &MeetingChatGuest) -> bool {
+    let Some(room) = state.room_repo.get_room(guest.room_id()).await else {
+        return false;
+    };
+    room.read()
+        .await
+        .has_active_participant(&guest.guest_id().to_string(), None)
 }
 
 /// A signed-in user whose role holds `admin.access`, with that role and its permissions. Extracting it

@@ -1,9 +1,10 @@
-//! Meeting admission, which signaling and the meeting-room handlers share, the meeting chat rules, and the
-//! meeting-room queries and writes other features call.
+//! Meeting admission, which signaling and the meeting-room handlers share, the meeting chat rules (for signed-in
+//! people and for guests), guests' meeting chat updates, and the meeting-room queries and writes other
+//! features call.
 
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Mutex, OnceLock},
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -18,10 +19,13 @@ use uuid::Uuid;
 
 use super::models::MeetingRoom;
 use crate::{
+    auth::guest_passes::MeetingChatGuest,
     common::{ApiError, ApiResult},
     db::DbPool,
     rooms::history::services::{connected_users, has_joined},
     schema::{meeting_room_invitations, meeting_rooms},
+    sfu::repository::RoomRepository,
+    signaling::message::SignalingMessage,
     social::{
         conversations::services::ConversationAccess,
         groups::services::{GroupAccessPolicy, verify_group_password},
@@ -100,6 +104,81 @@ pub(crate) async fn authorize_meeting_chat(
     } else {
         Err(ApiError::forbidden("Join the meeting to use its chat"))
     }
+}
+
+/// The guest side of [`authorize_meeting_chat`]: a guest pass is for the meeting chat of one room, and the
+/// pass extractor has checked that the guest is still connected to it. They may read and write that meeting
+/// chat only. Fails with 403 for any other room.
+pub(crate) fn authorize_meeting_chat_guest(
+    room_id: &str,
+    guest: &MeetingChatGuest,
+) -> ApiResult<()> {
+    if guest.room_id() == room_id {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("Join the meeting to use its chat"))
+    }
+}
+
+/// How long a meeting chat change waits before guests hear of it, so a burst of changes reaches each guest as
+/// one reload.
+const GUEST_UPDATE_DELAY: Duration = Duration::from_millis(500);
+
+/// Rooms with a guest update waiting to go out.
+#[derive(Default)]
+struct PendingGuestUpdates {
+    rooms: Mutex<HashSet<String>>,
+}
+
+impl PendingGuestUpdates {
+    /// Marks the room as waiting. Returns `false` when it already was, so the waiting update covers this change.
+    fn claim(&self, room_id: &str) -> bool {
+        self.rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(room_id.to_string())
+    }
+
+    fn release(&self, room_id: &str) {
+        self.rooms
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(room_id);
+    }
+}
+
+/// Tells the guests in the room that its meeting chat changed, so they reload it. Guests have no social
+/// events connection; signed-in people learn it there. Changes within [`GUEST_UPDATE_DELAY`] share one update,
+/// so a busy chat does not make every guest reload on every message. Runs in the background: the room lock can
+/// be busy while someone joins, and the caller's response must not wait for it.
+pub(crate) fn notify_meeting_chat_guests(
+    room_repo: &Arc<dyn RoomRepository>,
+    room_id: &str,
+    conversation_id: Uuid,
+) {
+    static PENDING: OnceLock<PendingGuestUpdates> = OnceLock::new();
+    let pending = PENDING.get_or_init(Default::default);
+    if !pending.claim(room_id) {
+        return;
+    }
+    let room_repo = Arc::clone(room_repo);
+    let room_id = room_id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(GUEST_UPDATE_DELAY).await;
+        // Released before sending: a change after this point gets its own update.
+        pending.release(&room_id);
+        let Some(room) = room_repo.get_room(&room_id).await else {
+            return;
+        };
+        let room = room.read().await;
+        for participant in room.participants.values() {
+            let is_guest = participant.participant.user_id.is_none()
+                && participant.participant.screen_share_of.is_none();
+            if is_guest {
+                let _ = participant.send(SignalingMessage::MeetingChatChanged { conversation_id });
+            }
+        }
+    });
 }
 
 /// Who receives the live updates of a meeting chat: the signed-in people connected to the room now.
@@ -319,11 +398,15 @@ async fn is_invited(
 #[cfg(test)]
 mod tests {
     use super::{
-        MeetingRoomAdmission, admission_without_password, failed_password_attempts,
-        is_valid_room_id, meeting_chat_allows,
+        MeetingRoomAdmission, PendingGuestUpdates, admission_without_password,
+        authorize_meeting_chat_guest, failed_password_attempts, is_valid_room_id,
+        meeting_chat_allows,
     };
-    use crate::social::{
-        conversations::services::ConversationAccess, groups::services::GroupAccessPolicy,
+    use crate::{
+        auth::guest_passes::MeetingChatGuest,
+        social::{
+            conversations::services::ConversationAccess, groups::services::GroupAccessPolicy,
+        },
     };
 
     #[test]
@@ -344,6 +427,27 @@ mod tests {
         for access in [ConversationAccess::Read, ConversationAccess::Write] {
             assert!(!meeting_chat_allows(access, false, false));
         }
+    }
+
+    #[test]
+    fn a_guest_pass_opens_only_the_meeting_chat_of_its_room() {
+        let guest = MeetingChatGuest::for_test("room-1", uuid::Uuid::new_v4(), "Ada");
+
+        assert!(authorize_meeting_chat_guest("room-1", &guest).is_ok());
+        assert!(authorize_meeting_chat_guest("room-2", &guest).is_err());
+        assert!(authorize_meeting_chat_guest("room-1-extra", &guest).is_err());
+    }
+
+    #[test]
+    fn changes_to_a_rooms_meeting_chat_share_one_pending_guest_update() {
+        let pending = PendingGuestUpdates::default();
+
+        assert!(pending.claim("room-1"));
+        assert!(!pending.claim("room-1"));
+        assert!(pending.claim("room-2"));
+
+        pending.release("room-1");
+        assert!(pending.claim("room-1"));
     }
 
     #[test]

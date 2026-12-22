@@ -2,11 +2,9 @@ use crate::sfu::packet_buffer::RtpPacketBuffer;
 use crate::sfu::participant::ParticipantConnection;
 use crate::sfu::peer_connection::SfuPeerConnection;
 use crate::sfu::simulcast::{Layer, LayerForwarder, LayerPacket, is_keyframe};
-use crate::signaling::message::{
-    ChatMessagePayload, ChatMessageReaction, ChatReplyPreview, SignalingMessage,
-};
+use crate::signaling::message::SignalingMessage;
 use metrics::counter;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, RwLock as StdRwLock,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -28,11 +26,6 @@ use webrtc::track::track_remote::TrackRemote;
 
 /// Six seconds of typical video RTP gives receiver writers time to recover from short scheduling stalls.
 const RTP_BROADCAST_CAPACITY: usize = 4096;
-const CHAT_HISTORY_CAPACITY: usize = 500;
-const ROOM_CHAT_RATE_LIMIT: usize = 50;
-/// Distinct emoji one meeting chat message can collect.
-const MAX_CHAT_MESSAGE_REACTIONS: usize = 20;
-const ROOM_CHAT_RATE_WINDOW: Duration = Duration::from_secs(5);
 const LOSS_RECOVERY_PLI_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Log current process memory usage
@@ -113,9 +106,6 @@ pub struct Room {
     /// the stale m-sections keep their msid and a rejoin with the same tracks produces duplicate
     /// a=msid lines that browsers reject.
     pub forwarded_senders: ForwardedSenders,
-    chat_history: VecDeque<ChatMessagePayload>,
-    last_chat_message_id: u64,
-    recent_chat_messages: VecDeque<Instant>,
 }
 
 impl Room {
@@ -131,9 +121,6 @@ impl Room {
             pending_negotiated_tracks: Arc::new(RwLock::new(HashMap::new())),
             forwarded_tracks: Arc::new(RwLock::new(HashMap::new())),
             forwarded_senders: Arc::new(RwLock::new(HashMap::new())),
-            chat_history: VecDeque::with_capacity(CHAT_HISTORY_CAPACITY),
-            last_chat_message_id: 0,
-            recent_chat_messages: VecDeque::with_capacity(ROOM_CHAT_RATE_LIMIT),
         }
     }
 
@@ -531,95 +518,6 @@ impl Room {
     /// Check if room is empty
     pub fn is_empty(&self) -> bool {
         self.participants.is_empty()
-    }
-
-    /// Keep recent chat attached to the active room for participants who join later.
-    pub fn allow_chat_message(&mut self) -> bool {
-        let now = Instant::now();
-        while self
-            .recent_chat_messages
-            .front()
-            .is_some_and(|sent_at| now.duration_since(*sent_at) >= ROOM_CHAT_RATE_WINDOW)
-        {
-            self.recent_chat_messages.pop_front();
-        }
-        if self.recent_chat_messages.len() >= ROOM_CHAT_RATE_LIMIT {
-            return false;
-        }
-        self.recent_chat_messages.push_back(now);
-        true
-    }
-
-    /// Stores a message under the next room-scoped ID and returns it as recorded.
-    pub fn record_chat_message(&mut self, mut message: ChatMessagePayload) -> ChatMessagePayload {
-        self.last_chat_message_id += 1;
-        message.id = self.last_chat_message_id;
-        if self.chat_history.len() == CHAT_HISTORY_CAPACITY {
-            self.chat_history.pop_front();
-        }
-        self.chat_history.push_back(message.clone());
-        message
-    }
-
-    /// Quote of a message still in the room's history.
-    pub fn chat_reply_preview(&self, message_id: u64) -> Option<ChatReplyPreview> {
-        self.chat_history
-            .iter()
-            .find(|message| message.id == message_id)
-            .map(|message| ChatReplyPreview {
-                id: message.id,
-                participant_id: message.participant_id.clone(),
-                participant_name: message.participant_name.clone(),
-                message: crate::social::messages::services::excerpt(&message.message),
-            })
-    }
-
-    /// Adds the participant's reaction, or removes it when they already reacted with the emoji. Returns
-    /// the message's reactions after the change, or `None` when nothing changed.
-    pub fn toggle_chat_reaction(
-        &mut self,
-        message_id: u64,
-        participant_id: &str,
-        emoji: &str,
-    ) -> Option<Vec<ChatMessageReaction>> {
-        let message = self
-            .chat_history
-            .iter_mut()
-            .find(|message| message.id == message_id)?;
-        match message
-            .reactions
-            .iter()
-            .position(|reaction| reaction.emoji == emoji)
-        {
-            Some(index) => {
-                let reaction = &mut message.reactions[index];
-                match reaction
-                    .participant_ids
-                    .iter()
-                    .position(|id| id == participant_id)
-                {
-                    Some(reactor) => {
-                        reaction.participant_ids.remove(reactor);
-                        if reaction.participant_ids.is_empty() {
-                            message.reactions.remove(index);
-                        }
-                    }
-                    None => reaction.participant_ids.push(participant_id.to_string()),
-                }
-            }
-            None if message.reactions.len() < MAX_CHAT_MESSAGE_REACTIONS => {
-                message.reactions.push(ChatMessageReaction {
-                    emoji: emoji.to_string(),
-                    participant_ids: vec![participant_id.to_string()],
-                });
-            }
-            None => return None,
-        }
-        Some(message.reactions.clone())
-    }
-
-    pub fn chat_history(&self) -> Vec<ChatMessagePayload> {
-        self.chat_history.iter().cloned().collect()
     }
 
     /// Broadcast a message to all participants in the room
@@ -1651,67 +1549,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_history_keeps_latest_messages_in_order() {
-        let mut room = Room::new("room-1".to_string());
-
-        for timestamp in 0..=CHAT_HISTORY_CAPACITY as u64 {
-            room.record_chat_message(ChatMessagePayload {
-                participant_id: "peer-1".to_string(),
-                participant_name: "Alice".to_string(),
-                message: format!("Message {timestamp}"),
-                timestamp,
-                ..ChatMessagePayload::default()
-            });
-        }
-
-        let history = room.chat_history();
-        assert_eq!(history.len(), CHAT_HISTORY_CAPACITY);
-        assert_eq!(history.first().unwrap().timestamp, 1);
-        assert_eq!(
-            history.last().unwrap().timestamp,
-            CHAT_HISTORY_CAPACITY as u64
-        );
-    }
-
-    #[test]
-    fn chat_messages_get_increasing_ids_and_reply_quotes() {
-        let mut room = Room::new("room-1".to_string());
-        let first = room.record_chat_message(ChatMessagePayload {
-            participant_id: "peer-1".to_string(),
-            participant_name: "Alice".to_string(),
-            message: "a".repeat(200),
-            ..ChatMessagePayload::default()
-        });
-        let second = room.record_chat_message(ChatMessagePayload::default());
-
-        assert_eq!((first.id, second.id), (1, 2));
-        let quote = room.chat_reply_preview(first.id).unwrap();
-        assert_eq!(quote.participant_name, "Alice");
-        assert!(quote.message.ends_with('…'));
-        assert!(room.chat_reply_preview(99).is_none());
-    }
-
-    #[test]
-    fn chat_reactions_toggle_per_participant() {
-        let mut room = Room::new("room-1".to_string());
-        let message = room.record_chat_message(ChatMessagePayload::default());
-
-        room.toggle_chat_reaction(message.id, "peer-1", "👍");
-        let reactions = room
-            .toggle_chat_reaction(message.id, "peer-2", "👍")
-            .unwrap();
-        assert_eq!(reactions[0].participant_ids, ["peer-1", "peer-2"]);
-
-        room.toggle_chat_reaction(message.id, "peer-1", "👍");
-        let reactions = room
-            .toggle_chat_reaction(message.id, "peer-2", "👍")
-            .unwrap();
-        assert!(reactions.is_empty());
-        assert!(room.chat_history()[0].reactions.is_empty());
-        assert!(room.toggle_chat_reaction(99, "peer-1", "👍").is_none());
-    }
-
-    #[test]
     fn screen_shares_only_send_and_skip_their_presenter() {
         let mut room = Room::new("room-1".to_string());
         for (id, screen_share_of) in [
@@ -1758,16 +1595,6 @@ mod tests {
         assert!(!room.can_mute("alice", "alice-screen"));
         assert!(!room.can_mute("alice-screen", "bob"));
         assert!(!room.can_mute("alice", "nobody"));
-    }
-
-    #[test]
-    fn chat_rate_limit_applies_across_room_participants() {
-        let mut room = Room::new("room-1".to_string());
-
-        for _ in 0..ROOM_CHAT_RATE_LIMIT {
-            assert!(room.allow_chat_message());
-        }
-        assert!(!room.allow_chat_message());
     }
 
     #[test]

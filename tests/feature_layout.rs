@@ -38,6 +38,7 @@ const ALLOWED_ROLE_REEXPORTS: &[&str] = &["routes::routes", "admin::admin_routes
 /// Files for non-HTTP concerns, named by noun. Paths are relative to `src/`.
 const NOUN_FILES: &[&str] = &[
     "auth/google.rs",
+    "auth/guest_passes.rs",
     "auth/jwt.rs",
     "rooms/history/recorder.rs",
     "social/gifs/giphy.rs",

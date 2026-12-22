@@ -14,14 +14,14 @@ use super::{
         DirectMessageRequestResponse, OpenDirectConversationResponse, RespondToDirectMessageRequest,
     },
     services::{
-        ConversationKind, ConversationResponse, authorize_conversation_read,
-        authorize_listed_conversation, conversation_response, mark_read, other_participants, unpin,
-        user_conversation, user_conversations,
+        ConversationAccess, ConversationKind, ConversationResponse, authorize_chat_actor,
+        authorize_listed_conversation, conversation_response, guest_conversation, mark_read,
+        other_participants, unpin, user_conversation, user_conversations,
     },
 };
 use crate::{
     AppState,
-    auth::CurrentUser,
+    auth::{ChatActor, CurrentUser},
     common::{ApiError, ApiResult},
     schema::{
         conversation_hidden_states, conversation_messages, conversation_pins, conversations,
@@ -43,16 +43,22 @@ pub(super) async fn list_conversations(
 }
 
 // GET /social/conversations/{id}
-/// One conversation with the user's unread count, also a meeting chat, which the list never shows.
+/// One conversation with the user's unread count, also a meeting chat, which the list never shows. A guest
+/// gets only the meeting chat of the room they are in.
 pub(super) async fn get_conversation(
     State(state): State<AppState>,
-    user: CurrentUser,
+    actor: ChatActor,
     Path(conversation_id): Path<Uuid>,
 ) -> ApiResult<Json<ConversationResponse>> {
     let mut conn = state.pool.get().await?;
-    Ok(Json(
-        user_conversation(&mut conn, conversation_id, user.id()).await?,
-    ))
+    let conversation = match &actor {
+        ChatActor::User(user) => user_conversation(&mut conn, conversation_id, user.id()).await?,
+        ChatActor::Guest(guest) => {
+            let last_read_sequence = state.guest_passes.last_read_sequence(guest);
+            guest_conversation(&mut conn, conversation_id, guest, last_read_sequence).await?
+        }
+    };
+    Ok(Json(conversation))
 }
 
 // DELETE /social/conversations/{id}
@@ -298,19 +304,29 @@ pub(super) async fn respond_to_direct_message_request(
 }
 
 // POST /social/conversations/{id}/read
+/// A guest may mark only the meeting chat of the room they are in; their read progress stays with their guest
+/// pass.
 pub(super) async fn mark_conversation_read(
     State(state): State<AppState>,
-    user: CurrentUser,
+    actor: ChatActor,
     Path(conversation_id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
-    let user_id = user.id();
     let mut conn = state.pool.get().await?;
-    authorize_conversation_read(&mut conn, conversation_id, user_id).await?;
+    authorize_chat_actor(&mut conn, conversation_id, &actor, ConversationAccess::Read).await?;
     let latest_sequence: Option<i64> = conversation_messages::table
         .filter(conversation_messages::conversation_id.eq(conversation_id))
         .select(diesel::dsl::max(conversation_messages::sequence))
         .first(&mut conn)
         .await?;
+    let user_id = match &actor {
+        ChatActor::User(user) => user.id(),
+        ChatActor::Guest(guest) => {
+            state
+                .guest_passes
+                .mark_read(guest, latest_sequence.unwrap_or(0));
+            return Ok(StatusCode::NO_CONTENT);
+        }
+    };
     let advanced = mark_read(
         &mut conn,
         conversation_id,

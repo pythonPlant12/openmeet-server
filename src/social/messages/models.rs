@@ -5,25 +5,28 @@ use uuid::Uuid;
 use crate::schema::{conversation_message_attachments, conversation_messages};
 
 /// A message in a conversation. `sequence` is global and increasing, so it orders a conversation's
-/// messages and serves as their ID. `sender_name` is the name at sending time.
+/// messages and serves as their ID. `sender_name` is the name at sending time. A guest's message in a
+/// meeting chat has no `sender_id`; `sender_guest_id` holds the guest's in-room ID instead.
 #[derive(Debug, Queryable, Selectable)]
 #[diesel(table_name = conversation_messages)]
 #[diesel(check_for_backend(diesel::pg::Pg))]
 pub(crate) struct ConversationMessage {
     pub(crate) sequence: i64,
     pub(crate) conversation_id: Uuid,
-    pub(crate) sender_id: Uuid,
+    pub(crate) sender_id: Option<Uuid>,
     pub(crate) sender_name: String,
     pub(crate) content: String,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) reply_to_sequence: Option<i64>,
+    pub(crate) sender_guest_id: Option<Uuid>,
 }
 
 #[derive(Debug, Insertable)]
 #[diesel(table_name = conversation_messages)]
 pub(crate) struct NewConversationMessage {
     pub(crate) conversation_id: Uuid,
-    pub(crate) sender_id: Uuid,
+    pub(crate) sender_id: Option<Uuid>,
+    pub(crate) sender_guest_id: Option<Uuid>,
     pub(crate) sender_name: String,
     pub(crate) content: String,
     pub(crate) reply_to_sequence: Option<i64>,

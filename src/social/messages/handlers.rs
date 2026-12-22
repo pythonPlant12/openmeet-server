@@ -9,7 +9,7 @@ use diesel::{
     deserialize::QueryableByName,
     prelude::*,
     sql_query,
-    sql_types::{Array, BigInt, Bool, Text, Uuid as SqlUuid},
+    sql_types::{Array, BigInt, Bool, Nullable, Text, Uuid as SqlUuid},
 };
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
@@ -22,17 +22,18 @@ use super::{
         MessageReplyPreview, ToggleMessageReactionRequest,
     },
     services::{
-        MessageAttachmentResponse, VoiceMessageDetails, attachment_url, excerpt, validate_reaction,
+        MessageAttachmentResponse, VoiceMessageDetails, attachment_url, excerpt, sender_key,
+        validate_reaction,
     },
 };
 use crate::{
     AppState,
     auth::{
-        CurrentUser,
+        ChatActor, CurrentUser,
         permissions::services::{Permission, require_permission},
     },
     common::{ApiError, ApiResult},
-    rooms::meetings::services::meeting_chat_recipients,
+    rooms::meetings::services::{meeting_chat_recipients, notify_meeting_chat_guests},
     schema::{
         conversation_members, conversation_message_attachments, conversation_messages,
         conversation_read_states, conversations, message_reactions, users,
@@ -41,9 +42,9 @@ use crate::{
         conversations::{
             models::Conversation,
             services::{
-                ConversationKind, authorize_conversation_access, authorize_conversation_read,
-                bump_for_new_message, conversation_receipts, group_avatar_url, mark_delivered,
-                mark_read, other_participants,
+                ConversationAccess, ConversationKind, authorize_chat_actor,
+                authorize_conversation_access, bump_for_new_message, conversation_receipts,
+                group_avatar_url, mark_delivered, mark_read, message_receipts, other_participants,
             },
         },
         events::services::{SocialAlert, SocialResource},
@@ -52,36 +53,37 @@ use crate::{
 };
 
 // POST /social/conversations/{id}/messages
+/// Sends a message. A guest may send one only in the meeting chat of the room they are in.
 pub(super) async fn create_message(
     State(state): State<AppState>,
-    user: CurrentUser,
+    actor: ChatActor,
     Path(conversation_id): Path<Uuid>,
     Json(request): Json<CreateConversationMessageRequest>,
 ) -> ApiResult<(StatusCode, Json<ConversationMessageResponse>)> {
-    let user_id = user.id();
     let content = validate_message_content(&request.content)?;
     let reply_to_sequence = request.reply_to_sequence;
     let mut conn = state.pool.get().await?;
-    require_permission(&mut conn, user_id, Permission::MessagesSend).await?;
+    authorize_sender(&state, &mut conn, &actor).await?;
 
+    let sender = &actor;
+    let app = &state;
     let (message, sender_nickname, recipients) = conn
         .transaction(async move |conn| {
-            authorize_conversation_access(conn, conversation_id, user_id).await?;
+            authorize_chat_actor(conn, conversation_id, sender, ConversationAccess::Write).await?;
+            sender.ensure_still_connected(app).await?;
             if let Some(sequence) = reply_to_sequence {
                 ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             }
             let recipients = conversation_participants(conn, conversation_id).await?;
             let (message, sender_nickname) =
-                insert_message(conn, conversation_id, user_id, content, reply_to_sequence).await?;
-            bump_for_new_message(conn, conversation_id, user_id).await?;
+                insert_message(conn, conversation_id, sender, content, reply_to_sequence).await?;
+            bump_for_new_message(conn, conversation_id, sender.user_id()).await?;
             Ok::<_, ApiError>((message, sender_nickname, recipients))
         })
         .await?;
 
-    state
-        .social_events
-        .publish(recipients.iter().copied(), SocialResource::Conversations);
-    alert_new_message(&state, &mut conn, &message, &recipients, false).await;
+    publish_conversation_change(&state, conversation_id, &recipients);
+    alert_new_message(&state, &mut conn, &message, &recipients.users, false).await;
 
     let reply_to = reply_preview(&mut conn, &message).await?;
     Ok((
@@ -108,7 +110,7 @@ pub(super) async fn toggle_message_reaction(
     let emoji = validate_reaction(&request.emoji)?;
     let mut conn = state.pool.get().await?;
     let recipients = conn
-        .transaction(async move |conn| -> ApiResult<Vec<Uuid>> {
+        .transaction(async move |conn| -> ApiResult<Recipients> {
             authorize_conversation_access(conn, conversation_id, user_id).await?;
             ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             let inserted = diesel::insert_into(message_reactions::table)
@@ -134,12 +136,10 @@ pub(super) async fn toggle_message_reaction(
         })
         .await?;
 
-    state
-        .social_events
-        .publish(recipients, SocialResource::Conversations);
+    publish_conversation_change(&state, conversation_id, &recipients);
 
     Ok(Json(
-        reaction_summaries(&mut conn, user_id, &[sequence])
+        reaction_summaries(&mut conn, Some(user_id), &[sequence])
             .await?
             .remove(&sequence)
             .unwrap_or_default(),
@@ -148,33 +148,46 @@ pub(super) async fn toggle_message_reaction(
 
 // GET /social/conversations/{id}/messages
 /// A page of messages, newest first, with how far the other participants have received and read them. The
-/// latest page, without `before`, also marks the conversation read.
+/// latest page, without `before`, also marks the conversation read. A guest may read only the meeting chat of
+/// the room they are in; their read progress stays with their guest pass.
 pub(super) async fn list_messages(
     State(state): State<AppState>,
-    user: CurrentUser,
+    actor: ChatActor,
     Path(conversation_id): Path<Uuid>,
     Query(query): Query<ListConversationMessagesQuery>,
 ) -> ApiResult<Json<ConversationMessagesResponse>> {
-    let user_id = user.id();
     let is_latest_page = query.before.is_none();
     let (before, limit) = validate_message_page(query)?;
     let mut conn = state.pool.get().await?;
-    authorize_conversation_read(&mut conn, conversation_id, user_id).await?;
+    authorize_chat_actor(&mut conn, conversation_id, &actor, ConversationAccess::Read).await?;
 
     // Capture this before reading the latest page advances the read state. The client needs the
     // exact boundary even when the unread range spans more than one history page.
     let first_unread_sequence = if is_latest_page {
-        let last_read_sequence = conversation_read_states::table
-            .find((conversation_id, user_id))
-            .select(conversation_read_states::last_read_sequence)
-            .first::<i64>(&mut conn)
-            .await
-            .optional()?
-            .unwrap_or(0);
-        conversation_messages::table
+        let unread = conversation_messages::table
             .filter(conversation_messages::conversation_id.eq(conversation_id))
-            .filter(conversation_messages::sender_id.ne(user_id))
-            .filter(conversation_messages::sequence.gt(last_read_sequence))
+            .into_boxed();
+        let unread = match &actor {
+            ChatActor::User(user) => {
+                let last_read_sequence = conversation_read_states::table
+                    .find((conversation_id, user.id()))
+                    .select(conversation_read_states::last_read_sequence)
+                    .first::<i64>(&mut conn)
+                    .await
+                    .optional()?
+                    .unwrap_or(0);
+                unread
+                    .filter(conversation_messages::sender_id.is_distinct_from(user.id()))
+                    .filter(conversation_messages::sequence.gt(last_read_sequence))
+            }
+            ChatActor::Guest(guest) => unread
+                .filter(conversation_messages::sender_guest_id.is_distinct_from(guest.guest_id()))
+                .filter(
+                    conversation_messages::sequence
+                        .gt(state.guest_passes.last_read_sequence(guest)),
+                ),
+        };
+        unread
             .select(diesel::dsl::min(conversation_messages::sequence))
             .first::<Option<i64>>(&mut conn)
             .await?
@@ -188,11 +201,12 @@ pub(super) async fn list_messages(
     if let Some(before) = before {
         message_query = message_query.filter(conversation_messages::sequence.lt(before));
     }
-    let mut messages: Vec<(ConversationMessage, String)> = message_query
-        .inner_join(users::table.on(users::id.eq(conversation_messages::sender_id)))
+    // Guests have no account, so their messages have no user row.
+    let mut messages: Vec<(ConversationMessage, Option<String>)> = message_query
+        .left_join(users::table.on(users::id.nullable().eq(conversation_messages::sender_id)))
         .order(conversation_messages::sequence.desc())
         .limit(limit + 1)
-        .select((ConversationMessage::as_select(), users::nickname))
+        .select((ConversationMessage::as_select(), users::nickname.nullable()))
         .load(&mut conn)
         .await?;
     let next_before = if messages.len() as i64 > limit {
@@ -208,15 +222,27 @@ pub(super) async fn list_messages(
             .first()
             .map(|(message, _)| message.sequence)
             .unwrap_or(0);
-        if mark_read(&mut conn, conversation_id, user_id, latest_sequence).await? {
-            // The senders' message status changes.
-            let others = other_participants(&mut conn, &[conversation_id], user_id).await?;
-            state
-                .social_events
-                .publish(others, SocialResource::Conversations);
+        match &actor {
+            ChatActor::User(user) => {
+                if mark_read(&mut conn, conversation_id, user.id(), latest_sequence).await? {
+                    // The senders' message status changes.
+                    let others =
+                        other_participants(&mut conn, &[conversation_id], user.id()).await?;
+                    state
+                        .social_events
+                        .publish(others, SocialResource::Conversations);
+                }
+            }
+            ChatActor::Guest(guest) => state.guest_passes.mark_read(guest, latest_sequence),
         }
     }
-    let receipts = conversation_receipts(&mut conn, conversation_id, user_id).await?;
+    let receipts = match &actor {
+        ChatActor::User(user) => {
+            conversation_receipts(&mut conn, conversation_id, user.id()).await?
+        }
+        // A guest only ever reads a meeting chat, which has no members whose progress counts.
+        ChatActor::Guest(_) => message_receipts(&[]),
+    };
 
     let sequences = messages
         .iter()
@@ -227,13 +253,14 @@ pub(super) async fn list_messages(
         .filter_map(|(message, _)| message.reply_to_sequence)
         .collect::<Vec<_>>();
     let replies = reply_previews(&mut conn, conversation_id, &reply_sequences).await?;
-    let mut reactions = reaction_summaries(&mut conn, user_id, &sequences).await?;
+    let mut reactions = reaction_summaries(&mut conn, actor.user_id(), &sequences).await?;
     let mut attachments = message_attachments(&mut conn, conversation_id, &sequences).await?;
 
     Ok(Json(ConversationMessagesResponse {
         messages: messages
             .into_iter()
             .map(|(message, sender_nickname)| {
+                let sender_nickname = sender_nickname.unwrap_or_default();
                 let reply_to = message
                     .reply_to_sequence
                     .and_then(|sequence| replies.get(&sequence).cloned());
@@ -255,25 +282,38 @@ pub(super) async fn list_messages(
     }))
 }
 
-/// Inserts the message under the sender's current name. Returns it with the sender's nickname. The caller
-/// has authorized the sender and checked the reply target. The sender's own device has the message, so their
-/// delivery progress rises to it without a report.
+/// Inserts the message under the sender's current name: a signed-in user's, or a guest's display name with
+/// their in-room ID and no account. Returns it with the sender's nickname, empty for a guest. The caller has
+/// authorized the sender and checked the reply target. A signed-in sender's own device has the message, so
+/// their delivery progress rises to it without a report.
 pub(super) async fn insert_message(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
-    sender_id: Uuid,
+    sender: &ChatActor,
     content: String,
     reply_to_sequence: Option<i64>,
 ) -> QueryResult<(ConversationMessage, String)> {
-    let (sender_name, sender_nickname) = users::table
-        .find(sender_id)
-        .select((users::name, users::nickname))
-        .first(conn)
-        .await?;
+    let (sender_id, sender_guest_id, sender_name, sender_nickname) = match sender {
+        ChatActor::User(user) => {
+            let (name, nickname) = users::table
+                .find(user.id())
+                .select((users::name, users::nickname))
+                .first::<(String, String)>(conn)
+                .await?;
+            (Some(user.id()), None, name, nickname)
+        }
+        ChatActor::Guest(guest) => (
+            None,
+            Some(guest.guest_id()),
+            guest.name().to_string(),
+            String::new(),
+        ),
+    };
     let message = diesel::insert_into(conversation_messages::table)
         .values(NewConversationMessage {
             conversation_id,
             sender_id,
+            sender_guest_id,
             sender_name,
             content,
             reply_to_sequence,
@@ -281,8 +321,29 @@ pub(super) async fn insert_message(
         .returning(ConversationMessage::as_returning())
         .get_result(conn)
         .await?;
-    mark_delivered(conn, conversation_id, sender_id, message.sequence).await?;
+    if let Some(sender_id) = sender_id {
+        mark_delivered(conn, conversation_id, sender_id, message.sequence).await?;
+    }
     Ok((message, sender_nickname))
+}
+
+/// What the sender needs before sending: a signed-in user the permission to send messages, a guest room in
+/// their message budget.
+pub(super) async fn authorize_sender(
+    state: &AppState,
+    conn: &mut AsyncPgConnection,
+    sender: &ChatActor,
+) -> ApiResult<()> {
+    match sender {
+        ChatActor::User(user) => {
+            require_permission(conn, user.id(), Permission::MessagesSend).await
+        }
+        ChatActor::Guest(guest) if state.guest_passes.allow_message(guest) => Ok(()),
+        ChatActor::Guest(_) => Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many messages. Wait a moment.",
+        )),
+    }
 }
 
 /// Fails with 404 when the conversation has no message with this sequence.
@@ -323,15 +384,24 @@ async fn reply_previews(
     if sequences.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(i64, Uuid, String, String, String)> = conversation_messages::table
-        .inner_join(users::table.on(users::id.eq(conversation_messages::sender_id)))
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        i64,
+        Option<Uuid>,
+        Option<Uuid>,
+        String,
+        Option<String>,
+        String,
+    )> = conversation_messages::table
+        .left_join(users::table.on(users::id.nullable().eq(conversation_messages::sender_id)))
         .filter(conversation_messages::conversation_id.eq(conversation_id))
         .filter(conversation_messages::sequence.eq_any(sequences))
         .select((
             conversation_messages::sequence,
             conversation_messages::sender_id,
+            conversation_messages::sender_guest_id,
             conversation_messages::sender_name,
-            users::nickname,
+            users::nickname.nullable(),
             conversation_messages::content,
         ))
         .load(conn)
@@ -363,14 +433,15 @@ async fn reply_previews(
     Ok(rows
         .into_iter()
         .map(
-            |(sequence, sender_id, sender_name, sender_nickname, content)| {
+            |(sequence, sender_id, sender_guest_id, sender_name, sender_nickname, content)| {
                 (
                     sequence,
                     MessageReplyPreview {
                         sequence,
-                        sender_id,
+                        sender_id: sender_key(sender_id, sender_guest_id),
+                        sender_is_guest: sender_id.is_none(),
                         sender_name,
-                        sender_nickname,
+                        sender_nickname: sender_nickname.unwrap_or_default(),
                         content: excerpt(&content),
                         attachment_file_name: attachment_metadata
                             .get(&sequence)
@@ -397,9 +468,10 @@ struct ReactionRow {
     reacted_by_me: bool,
 }
 
+/// The reactions of the messages, with which of them the viewer added. A guest (`None`) cannot react.
 async fn reaction_summaries(
     conn: &mut AsyncPgConnection,
-    viewer_id: Uuid,
+    viewer_id: Option<Uuid>,
     sequences: &[i64],
 ) -> QueryResult<HashMap<i64, Vec<MessageReactionSummary>>> {
     if sequences.is_empty() {
@@ -407,13 +479,13 @@ async fn reaction_summaries(
     }
     let rows: Vec<ReactionRow> = sql_query(
         "SELECT message_sequence, emoji, COUNT(*)::BIGINT AS count,
-                BOOL_OR(user_id = $1) AS reacted_by_me
+                COALESCE(BOOL_OR(user_id = $1), FALSE) AS reacted_by_me
          FROM message_reactions
          WHERE message_sequence = ANY($2)
          GROUP BY message_sequence, emoji
          ORDER BY message_sequence, MIN(created_at), emoji",
     )
-    .bind::<SqlUuid, _>(viewer_id)
+    .bind::<Nullable<SqlUuid>, _>(viewer_id)
     .bind::<Array<BigInt>, _>(sequences.to_vec())
     .load(conn)
     .await?;
@@ -455,19 +527,23 @@ pub(super) async fn alert_new_message(
     }) {
         return;
     }
+    // Only a guest's message, which is always in a meeting chat, has no account.
+    let Some(sender_id) = message.sender_id else {
+        return;
+    };
     let avatar_url = match &conversation {
         Some(conversation)
             if ConversationKind::of(conversation) == Some(ConversationKind::Group) =>
         {
             group_avatar_url(conversation)
         }
-        _ => sender_avatar_url(conn, message.sender_id).await,
+        _ => sender_avatar_url(conn, sender_id).await,
     };
     let conversation_title = conversation.and_then(|conversation| conversation.title);
     let recipients = participants
         .iter()
         .copied()
-        .filter(|participant_id| *participant_id != message.sender_id);
+        .filter(|participant_id| *participant_id != sender_id);
     state
         .social_events
         .alert(
@@ -476,7 +552,7 @@ pub(super) async fn alert_new_message(
             SocialAlert::Message {
                 conversation_id: message.conversation_id,
                 sequence: message.sequence,
-                sender_id: message.sender_id,
+                sender_id,
                 sender_name: message.sender_name.clone(),
                 conversation_title,
                 avatar_url,
@@ -501,36 +577,62 @@ async fn sender_avatar_url(conn: &mut AsyncPgConnection, sender_id: Uuid) -> Opt
         .map(|key| user_avatar_url(sender_id, &key))
 }
 
+/// Who hears about a change in a conversation: its signed-in users, and for a meeting chat also the guests
+/// in its room.
+pub(super) struct Recipients {
+    pub(super) users: Vec<Uuid>,
+    pub(super) meeting_room_id: Option<String>,
+}
+
 /// Everyone in the conversation: the two users of a direct conversation, a group's members, or the people
 /// in a meeting chat's room.
 pub(super) async fn conversation_participants(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
-) -> QueryResult<Vec<Uuid>> {
+) -> QueryResult<Recipients> {
     let conversation: Conversation = conversations::table
         .find(conversation_id)
         .select(Conversation::as_select())
         .first(conn)
         .await?;
 
-    if let Some(room_id) = conversation.meeting_room_id.as_deref() {
-        return meeting_chat_recipients(conn, room_id).await;
-    }
-    if ConversationKind::of(&conversation) == Some(ConversationKind::Direct) {
-        return Ok([
+    let users = if let Some(room_id) = conversation.meeting_room_id.as_deref() {
+        meeting_chat_recipients(conn, room_id).await?
+    } else if ConversationKind::of(&conversation) == Some(ConversationKind::Direct) {
+        [
             conversation.direct_user_low_id,
             conversation.direct_user_high_id,
         ]
         .into_iter()
         .flatten()
-        .collect());
-    }
+        .collect()
+    } else {
+        conversation_members::table
+            .filter(conversation_members::conversation_id.eq(conversation_id))
+            .select(conversation_members::user_id)
+            .load(conn)
+            .await?
+    };
+    Ok(Recipients {
+        users,
+        meeting_room_id: conversation.meeting_room_id,
+    })
+}
 
-    conversation_members::table
-        .filter(conversation_members::conversation_id.eq(conversation_id))
-        .select(conversation_members::user_id)
-        .load(conn)
-        .await
+/// Tells everyone in the conversation that it changed: signed-in users through their social events, and the
+/// guests in a meeting chat's room over signaling.
+pub(super) fn publish_conversation_change(
+    state: &AppState,
+    conversation_id: Uuid,
+    recipients: &Recipients,
+) {
+    state.social_events.publish(
+        recipients.users.iter().copied(),
+        SocialResource::Conversations,
+    );
+    if let Some(room_id) = recipients.meeting_room_id.as_deref() {
+        notify_meeting_chat_guests(&state.room_repo, room_id, conversation_id);
+    }
 }
 
 pub(super) fn message_response(
@@ -543,7 +645,8 @@ pub(super) fn message_response(
     ConversationMessageResponse {
         sequence: message.sequence,
         conversation_id: message.conversation_id,
-        sender_id: message.sender_id,
+        sender_id: sender_key(message.sender_id, message.sender_guest_id),
+        sender_is_guest: message.sender_id.is_none(),
         sender_name: message.sender_name,
         sender_nickname,
         content: message.content,
