@@ -24,7 +24,7 @@ use openmeet_server::{
     build_router,
     db::create_pool,
     email::{EmailRenderer, EmailService, LogTransport},
-    rooms::MeetingRecorder,
+    rooms::{MeetingChatGuestUpdates, MeetingRecorder},
     sfu::{
         participant::{Participant, ParticipantConnection},
         repository::{InMemoryRoomRepository, RoomRepository},
@@ -85,6 +85,7 @@ fn test_router_with(guest_passes: GuestPasses, room_repo: Arc<InMemoryRoomReposi
         // Google sign-in is off, as when GOOGLE_CLIENT_ID is not set.
         google: None,
         guest_passes,
+        meeting_chat_guest_updates: MeetingChatGuestUpdates::new(),
     })
 }
 

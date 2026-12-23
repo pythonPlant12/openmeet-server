@@ -506,7 +506,7 @@ pub(crate) fn publish_conversation_change(
         SocialResource::Conversations,
     );
     if let Some(room_id) = recipients.meeting_room_id.as_deref() {
-        notify_meeting_chat_guests(&state.room_repo, room_id, conversation_id);
+        notify_meeting_chat_guests(state, room_id, conversation_id);
     }
 }
 

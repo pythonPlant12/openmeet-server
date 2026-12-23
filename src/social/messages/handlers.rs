@@ -33,15 +33,11 @@ use crate::{
     AppState,
     auth::{ChatActor, CurrentUser},
     common::{ApiError, ApiResult},
-    schema::{
-        conversation_message_attachments, conversation_messages, conversation_read_states,
-        message_reactions, users,
-    },
+    schema::{conversation_message_attachments, conversation_messages, message_reactions, users},
     social::conversations::services::{
         ConversationAccess, ConversationKind, authorize_chat_actor, authorize_conversation_access,
-        bump_for_new_message, conversation_live_room, conversation_receipts,
-        guest_last_read_sequence, mark_guest_read, mark_read, message_receipts,
-        publish_progress_change,
+        bump_for_new_message, conversation_live_room, conversation_receipts, last_read_sequence,
+        mark_read_by, message_receipts, publish_progress_change,
     },
 };
 
@@ -187,30 +183,14 @@ pub(super) async fn list_messages(
         let unread = conversation_messages::table
             .filter(conversation_messages::conversation_id.eq(conversation_id))
             .into_boxed();
-        let unread = match &actor {
-            ChatActor::User(user) => {
-                let last_read_sequence = conversation_read_states::table
-                    .find((conversation_id, user.id()))
-                    .select(conversation_read_states::last_read_sequence)
-                    .first::<i64>(&mut conn)
-                    .await
-                    .optional()?
-                    .unwrap_or(0);
-                unread
-                    .filter(conversation_messages::sender_id.is_distinct_from(user.id()))
-                    .filter(conversation_messages::sequence.gt(last_read_sequence))
-            }
-            ChatActor::Guest(guest) => {
-                let last_read_sequence =
-                    guest_last_read_sequence(&mut conn, conversation_id, guest.guest_id()).await?;
-                unread
-                    .filter(
-                        conversation_messages::sender_guest_id.is_distinct_from(guest.guest_id()),
-                    )
-                    .filter(conversation_messages::sequence.gt(last_read_sequence))
-            }
-        };
+        let last_read = last_read_sequence(&mut conn, conversation_id, &actor).await?;
+        // From someone else: exactly one sender column is set, so the reader sent it only when both match.
+        let own = conversation_messages::sender_id
+            .is_not_distinct_from(actor.user_id())
+            .and(conversation_messages::sender_guest_id.is_not_distinct_from(actor.guest_id()));
         unread
+            .filter(diesel::dsl::not(own))
+            .filter(conversation_messages::sequence.gt(last_read))
             .select(diesel::dsl::min(conversation_messages::sequence))
             .first::<Option<i64>>(&mut conn)
             .await?
@@ -245,21 +225,7 @@ pub(super) async fn list_messages(
             .first()
             .map(|(message, _)| message.sequence)
             .unwrap_or(0);
-        let advanced = match &actor {
-            ChatActor::User(user) => {
-                mark_read(&mut conn, conversation_id, user.id(), latest_sequence).await?
-            }
-            ChatActor::Guest(guest) => {
-                mark_guest_read(
-                    &mut conn,
-                    conversation_id,
-                    guest.guest_id(),
-                    latest_sequence,
-                )
-                .await?
-            }
-        };
-        if advanced {
+        if mark_read_by(&mut conn, conversation_id, &actor, latest_sequence).await? {
             // The senders' message status changes.
             publish_progress_change(&state, &mut conn, &[conversation_id], actor.user_id()).await?;
         }

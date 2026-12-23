@@ -34,7 +34,7 @@ use crate::{
     },
     schema::{
         conversation_guest_read_states, conversation_hidden_states, conversation_members,
-        conversation_messages, conversation_pins, conversations,
+        conversation_messages, conversation_pins, conversation_read_states, conversations,
     },
     sfu::repository::RoomRepository,
     social::{events::services::SocialResource, groups::services::GroupAccessPolicy},
@@ -563,6 +563,43 @@ pub(crate) async fn meeting_chat(
         .map(|chat| (chat, created)))
 }
 
+/// The highest sequence the actor read in the conversation, 0 before their first read: a signed-in user's read
+/// state, or a guest's progress in the meeting chat. The caller has authorized access to the conversation.
+pub(crate) async fn last_read_sequence(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    actor: &ChatActor,
+) -> QueryResult<i64> {
+    match actor {
+        ChatActor::User(user) => Ok(conversation_read_states::table
+            .find((conversation_id, user.id()))
+            .select(conversation_read_states::last_read_sequence)
+            .first::<i64>(conn)
+            .await
+            .optional()?
+            .unwrap_or(0)),
+        ChatActor::Guest(guest) => {
+            guest_last_read_sequence(conn, conversation_id, guest.guest_id()).await
+        }
+    }
+}
+
+/// Advances the actor's read progress to `latest_sequence`, like [`mark_read`] for a signed-in user and
+/// [`mark_guest_read`] for a guest. Returns whether it rose. The caller has authorized access to the conversation.
+pub(crate) async fn mark_read_by(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    actor: &ChatActor,
+    latest_sequence: i64,
+) -> QueryResult<bool> {
+    match actor {
+        ChatActor::User(user) => mark_read(conn, conversation_id, user.id(), latest_sequence).await,
+        ChatActor::Guest(guest) => {
+            mark_guest_read(conn, conversation_id, guest.guest_id(), latest_sequence).await
+        }
+    }
+}
+
 /// Advances the user's read progress to `latest_sequence` and clears their unread flag. A read message has also
 /// reached the user's device, so delivery progress rises with it. Neither ever moves back. Returns whether
 /// either rose, so the caller can tell the other participants. The caller has authorized access to the
@@ -860,7 +897,7 @@ pub(crate) async fn publish_progress_change(
                 .into_iter()
                 .filter(|user_id| Some(*user_id) != reader),
         );
-        notify_meeting_chat_guests(&state.room_repo, &room_id, conversation_id);
+        notify_meeting_chat_guests(state, &room_id, conversation_id);
     }
     state
         .social_events

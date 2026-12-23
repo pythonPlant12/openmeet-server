@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use super::models::MeetingRoom;
 use crate::{
-    auth::guest_passes::MeetingChatGuest,
+    AppState,
+    auth::{ChatActor, guest_passes::MeetingChatGuest},
     common::{ApiError, ApiResult},
     db::DbPool,
     rooms::history::services::has_joined,
@@ -214,13 +215,17 @@ pub(crate) fn authorize_meeting_chat_guest(
 /// one reload.
 const GUEST_UPDATE_DELAY: Duration = Duration::from_millis(500);
 
-/// Rooms with a guest update waiting to go out.
-#[derive(Default)]
-struct PendingGuestUpdates {
-    rooms: Mutex<HashSet<String>>,
+/// Rooms with a guest update waiting to go out, shared by every request through `AppState`.
+#[derive(Clone, Default)]
+pub struct MeetingChatGuestUpdates {
+    rooms: Arc<Mutex<HashSet<String>>>,
 }
 
-impl PendingGuestUpdates {
+impl MeetingChatGuestUpdates {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Marks the room as waiting. Returns `false` when it already was, so the waiting update covers this change.
     fn claim(&self, room_id: &str) -> bool {
         self.rooms
@@ -241,17 +246,12 @@ impl PendingGuestUpdates {
 /// events connection; signed-in people learn it there. Changes within [`GUEST_UPDATE_DELAY`] share one update,
 /// so a busy chat does not make every guest reload on every message. Runs in the background: the room lock can
 /// be busy while someone joins, and the caller's response must not wait for it.
-pub(crate) fn notify_meeting_chat_guests(
-    room_repo: &Arc<dyn RoomRepository>,
-    room_id: &str,
-    conversation_id: Uuid,
-) {
-    static PENDING: OnceLock<PendingGuestUpdates> = OnceLock::new();
-    let pending = PENDING.get_or_init(Default::default);
+pub(crate) fn notify_meeting_chat_guests(state: &AppState, room_id: &str, conversation_id: Uuid) {
+    let pending = state.meeting_chat_guest_updates.clone();
     if !pending.claim(room_id) {
         return;
     }
-    let room_repo = Arc::clone(room_repo);
+    let room_repo = Arc::clone(&state.room_repo);
     let room_id = room_id.to_string();
     tokio::spawn(async move {
         tokio::time::sleep(GUEST_UPDATE_DELAY).await;
@@ -277,6 +277,15 @@ pub(crate) fn notify_meeting_chat_guests(
 pub(crate) enum MeetingChatPerson {
     User(Uuid),
     Guest(Uuid),
+}
+
+impl From<&ChatActor> for MeetingChatPerson {
+    fn from(actor: &ChatActor) -> Self {
+        match actor {
+            ChatActor::User(user) => Self::User(user.id()),
+            ChatActor::Guest(guest) => Self::Guest(guest.guest_id()),
+        }
+    }
 }
 
 /// Everyone in the room except the sender, each person once: a signed-in user with several connections counts
@@ -512,7 +521,7 @@ async fn is_invited(
 #[cfg(test)]
 mod tests {
     use super::{
-        LiveRoom, MeetingChatPerson, MeetingRoomAdmission, PendingGuestUpdates,
+        LiveRoom, MeetingChatGuestUpdates, MeetingChatPerson, MeetingRoomAdmission,
         admission_without_password, authorize_meeting_chat_guest, failed_password_attempts,
         is_valid_room_id, meeting_chat_allows, meeting_chat_creator, recipients_in_room,
     };
@@ -641,7 +650,7 @@ mod tests {
 
     #[test]
     fn changes_to_a_rooms_meeting_chat_share_one_pending_guest_update() {
-        let pending = PendingGuestUpdates::default();
+        let pending = MeetingChatGuestUpdates::new();
 
         assert!(pending.claim("room-1"));
         assert!(!pending.claim("room-1"));

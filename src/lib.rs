@@ -19,7 +19,7 @@ use auth::{GoogleVerifier, GuestPasses, JwtConfig};
 use common::http::{cors_layer, with_request_tracing};
 use db::DbPool;
 use email::EmailService;
-use rooms::MeetingRecorder;
+use rooms::{MeetingChatGuestUpdates, MeetingRecorder};
 use sfu::repository::RoomRepository;
 use signaling::handler::websocket_handler;
 use social::SocialEventHub;
@@ -40,6 +40,8 @@ pub struct AppState {
     pub google: Option<GoogleVerifier>,
     /// The meeting chat passes of connected guests, issued and revoked by signaling.
     pub guest_passes: GuestPasses,
+    /// Rooms whose guests are about to hear that the meeting chat changed.
+    pub meeting_chat_guest_updates: MeetingChatGuestUpdates,
 }
 
 impl axum::extract::FromRef<AppState> for Arc<dyn RoomRepository> {

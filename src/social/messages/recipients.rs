@@ -26,10 +26,7 @@ pub(super) async fn record_meeting_message_recipients(
     message_sequence: i64,
     sender: &ChatActor,
 ) -> QueryResult<()> {
-    let sender = match sender {
-        ChatActor::User(user) => MeetingChatPerson::User(user.id()),
-        ChatActor::Guest(guest) => MeetingChatPerson::Guest(guest.guest_id()),
-    };
+    let sender = MeetingChatPerson::from(sender);
     let mut users = Vec::new();
     let mut guests = Vec::new();
     for recipient in live.recipients(sender) {
@@ -67,10 +64,7 @@ pub(super) async fn own_meeting_message_receipts(
     shown: impl Iterator<Item = &ConversationMessage>,
 ) -> QueryResult<HashMap<i64, MessageReceipts>> {
     let sequences = shown
-        .filter(|message| match reader {
-            ChatActor::User(user) => message.sender_id == Some(user.id()),
-            ChatActor::Guest(guest) => message.sender_guest_id == Some(guest.guest_id()),
-        })
+        .filter(|message| reader.is_sender(message.sender_id, message.sender_guest_id))
         .map(|message| message.sequence)
         .collect::<Vec<_>>();
     if sequences.is_empty() {

@@ -7,4 +7,5 @@ pub(crate) mod meetings;
 mod routes;
 
 pub use history::MeetingRecorder;
+pub use meetings::services::MeetingChatGuestUpdates;
 pub(crate) use routes::routes;

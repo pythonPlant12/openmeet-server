@@ -16,8 +16,8 @@ use super::{
     services::{
         ConversationAccess, ConversationKind, ConversationResponse, authorize_chat_actor,
         authorize_listed_conversation, conversation_live_room, conversation_response,
-        guest_conversation, mark_guest_delivered, mark_guest_read, mark_read,
-        publish_progress_change, unpin, user_conversation, user_conversations,
+        guest_conversation, mark_guest_delivered, mark_read_by, publish_progress_change, unpin,
+        user_conversation, user_conversations,
     },
 };
 use crate::{
@@ -327,29 +327,15 @@ pub(super) async fn mark_conversation_read(
         .first(&mut conn)
         .await?;
     let latest_sequence = latest_sequence.unwrap_or(0);
-    let user_id = match &actor {
-        ChatActor::User(user) => user.id(),
-        ChatActor::Guest(guest) => {
-            if mark_guest_read(
-                &mut conn,
-                conversation_id,
-                guest.guest_id(),
-                latest_sequence,
-            )
-            .await?
-            {
-                publish_progress_change(&state, &mut conn, &[conversation_id], None).await?;
-            }
-            return Ok(StatusCode::NO_CONTENT);
-        }
-    };
-    let advanced = mark_read(&mut conn, conversation_id, user_id, latest_sequence).await?;
+    let advanced = mark_read_by(&mut conn, conversation_id, &actor, latest_sequence).await?;
     // Other open sessions of the same user refresh their unread badges, and the senders their message status.
-    state
-        .social_events
-        .publish([user_id], SocialResource::Conversations);
+    if let Some(user_id) = actor.user_id() {
+        state
+            .social_events
+            .publish([user_id], SocialResource::Conversations);
+    }
     if advanced {
-        publish_progress_change(&state, &mut conn, &[conversation_id], Some(user_id)).await?;
+        publish_progress_change(&state, &mut conn, &[conversation_id], actor.user_id()).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

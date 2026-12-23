@@ -16,7 +16,7 @@ use openmeet_server::auth::{GoogleVerifier, GuestPasses, JwtConfig};
 use openmeet_server::build_router;
 use openmeet_server::db::create_pool;
 use openmeet_server::email::EmailService;
-use openmeet_server::rooms::MeetingRecorder;
+use openmeet_server::rooms::{MeetingChatGuestUpdates, MeetingRecorder};
 use openmeet_server::sfu::repository::{InMemoryRoomRepository, RoomRepository};
 use openmeet_server::social::SocialEventHub;
 use openmeet_server::storage::S3ObjectStorage;
@@ -113,6 +113,7 @@ async fn main() {
         email,
         google,
         guest_passes: GuestPasses::new(),
+        meeting_chat_guest_updates: MeetingChatGuestUpdates::new(),
     };
 
     let app = build_router(state);

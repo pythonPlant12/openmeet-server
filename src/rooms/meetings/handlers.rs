@@ -125,7 +125,7 @@ pub(super) async fn open_meeting_chat(
         .ok_or_else(|| ApiError::not_found("This meeting has no chat yet"))?;
     if created {
         // Guests already in the room open it now.
-        notify_meeting_chat_guests(&state.room_repo, &room_id, chat.id);
+        notify_meeting_chat_guests(&state, &room_id, chat.id);
     }
     match &actor {
         ChatActor::User(user) => Ok(Json(

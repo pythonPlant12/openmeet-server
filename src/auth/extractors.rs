@@ -90,6 +90,19 @@ impl ChatActor {
         }
     }
 
+    /// The guest's in-room ID, or `None` for a signed-in user.
+    pub(crate) fn guest_id(&self) -> Option<Uuid> {
+        match self {
+            Self::User(_) => None,
+            Self::Guest(guest) => Some(guest.guest_id()),
+        }
+    }
+
+    /// Whether this actor sent a message with these sender columns (exactly one of them is set).
+    pub(crate) fn is_sender(&self, sender_id: Option<Uuid>, sender_guest_id: Option<Uuid>) -> bool {
+        sender_id == self.user_id() && sender_guest_id == self.guest_id()
+    }
+
     /// Checks again that a guest's pass is live and their connection still in the room (`live`, read for the
     /// conversation's room just before), for a write that commits after a slow request such as an upload,
     /// during which the guest may have left. Fails with 401 like the extractor. A signed-in user always passes.
