@@ -39,7 +39,10 @@ const MUTE_RATE_WINDOW: Duration = Duration::from_secs(5);
 /// a second come back after that. Each choice can make the SFU ask a sender for a keyframe.
 const RECEIVE_LAYER_BURST: f64 = 30.0;
 const RECEIVE_LAYER_PER_SECOND: f64 = 10.0;
-const SIGNALING_PROTOCOL_VERSION: u16 = 2;
+/// Bump with every change to the signaling messages, on both sides (`openmeet-client/src/services/signaling.ts`),
+/// so an old client is refused instead of misreading messages. 3: room chat moved to meeting chats
+/// (`meetingChatChanged`, `joined.guestChatToken`), and `setReceiveLayer`.
+const SIGNALING_PROTOCOL_VERSION: u16 = 3;
 const MAX_SIGNALING_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
@@ -301,14 +304,20 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     gauge!("sfu_active_connections").decrement(1.0);
 }
 
+fn check_protocol_version(protocol_version: u16) -> Result<(), String> {
+    if protocol_version == SIGNALING_PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err("Unsupported signaling protocol".to_string())
+    }
+}
+
 async fn authenticate_session(
     state: &AppState,
     protocol_version: u16,
     access_token: Option<&str>,
 ) -> Result<SessionIdentity, String> {
-    if protocol_version != SIGNALING_PROTOCOL_VERSION {
-        return Err("Unsupported signaling protocol".to_string());
-    }
+    check_protocol_version(protocol_version)?;
 
     let Some(access_token) = access_token else {
         return Ok(SessionIdentity {
@@ -1769,7 +1778,13 @@ async fn handle_message(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::ReceiveLayerBudget;
+    use super::{ReceiveLayerBudget, check_protocol_version};
+
+    #[test]
+    fn clients_from_before_meeting_chats_and_receive_layers_are_refused() {
+        assert!(check_protocol_version(2).is_err());
+        assert!(check_protocol_version(3).is_ok());
+    }
 
     #[test]
     fn receive_layer_choices_allow_a_burst_then_a_steady_rate() {

@@ -163,13 +163,13 @@ mod tests {
     #[test]
     fn test_authenticate_message_uses_camel_case() {
         let msg = SignalingMessage::Authenticate {
-            protocol_version: 2,
+            protocol_version: 3,
             access_token: None,
         };
 
         assert_eq!(
             serde_json::to_string(&msg).unwrap(),
-            r#"{"type":"authenticate","protocolVersion":2,"accessToken":null}"#
+            r#"{"type":"authenticate","protocolVersion":3,"accessToken":null}"#
         );
     }
 
