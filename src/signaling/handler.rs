@@ -707,10 +707,15 @@ async fn handle_message(
                                 })
                             }));
 
-                            let raw_pc_for_check = Arc::clone(&raw_pc);
+                            // Weak, so a participant who leaves within 8 s does not keep the closed
+                            // connection and its UDP sockets until this check runs.
+                            let raw_pc_for_check = Arc::downgrade(&raw_pc);
                             let participant_id_for_check = participant_id.to_string();
                             tokio::spawn(async move {
                                 tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                                let Some(raw_pc_for_check) = raw_pc_for_check.upgrade() else {
+                                    return;
+                                };
                                 let ice_state = raw_pc_for_check.ice_connection_state();
                                 let peer_state = raw_pc_for_check.connection_state();
 
@@ -731,20 +736,20 @@ async fn handle_message(
                             });
                         }
 
-                        // Set up track handler to forward media to other participants
-                        let room_lock_clone = Arc::clone(&room_lock);
+                        // Set up track handler to forward media to other participants. The peer
+                        // connection stores this handler, so it holds the room only weakly.
+                        let room_weak = Arc::downgrade(&room_lock);
                         let participant_id_clone = participant_id.to_string();
                         let session_user_id_for_track = session_user_id;
 
                         {
                             let pc = peer_conn.lock().await;
-                            // Get the raw peer connection for PLI forwarding
-                            let sender_peer_connection = pc.get_peer_connection();
 
-                            pc.on_track(move |track, receiver| {
-                                let room_lock = Arc::clone(&room_lock_clone);
+                            pc.on_track(move |track, receiver, sender_pc| {
+                                let Some(room_lock) = room_weak.upgrade() else {
+                                    return;
+                                };
                                 let participant_id = participant_id_clone.clone();
-                                let sender_pc = Arc::clone(&sender_peer_connection);
 
                                 tokio::spawn(async move {
                                     // Registering takes the room lock only briefly; adding the track to
