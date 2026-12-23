@@ -10,16 +10,15 @@ use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::super::{
-    handlers::{
-        Recipients, alert_new_message, authorize_sender, conversation_participants,
-        ensure_message_in_conversation, insert_message, message_response,
-        publish_conversation_change, reply_preview,
-    },
     models::{
         ConversationMessage, ConversationMessageAttachment, NewConversationMessageAttachment,
     },
-    serializers::ConversationMessageResponse,
-    services::{MessageAttachmentResponse, VoiceMessageDetails, attachment_url},
+    services::{
+        ConversationMessageResponse, MessageAttachmentResponse, Recipients, VoiceMessageDetails,
+        alert_new_message, attachment_url, authorize_sender, conversation_participants,
+        ensure_message_in_conversation, insert_message, message_response,
+        publish_conversation_change, reply_preview,
+    },
 };
 use crate::{
     AppState,
