@@ -1,0 +1,2 @@
+DROP TABLE conversation_guest_read_states;
+DROP TABLE meeting_message_recipients;

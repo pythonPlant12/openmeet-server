@@ -15,13 +15,14 @@ use super::{
     },
     services::{
         ConversationAccess, ConversationKind, ConversationResponse, authorize_chat_actor,
-        authorize_listed_conversation, conversation_response, guest_conversation, mark_read,
-        other_participants, unpin, user_conversation, user_conversations,
+        authorize_listed_conversation, conversation_response, guest_conversation,
+        mark_guest_delivered, mark_guest_read, mark_read, publish_progress_change, unpin,
+        user_conversation, user_conversations,
     },
 };
 use crate::{
     AppState,
-    auth::{ChatActor, CurrentUser},
+    auth::{ChatActor, CurrentUser, guest_passes::MeetingChatGuest},
     common::{ApiError, ApiResult},
     schema::{
         conversation_hidden_states, conversation_messages, conversation_pins, conversations,
@@ -53,10 +54,7 @@ pub(super) async fn get_conversation(
     let mut conn = state.pool.get().await?;
     let conversation = match &actor {
         ChatActor::User(user) => user_conversation(&mut conn, conversation_id, user.id()).await?,
-        ChatActor::Guest(guest) => {
-            let last_read_sequence = state.guest_passes.last_read_sequence(guest);
-            guest_conversation(&mut conn, conversation_id, guest, last_read_sequence).await?
-        }
+        ChatActor::Guest(guest) => guest_conversation(&mut conn, conversation_id, guest).await?,
     };
     Ok(Json(conversation))
 }
@@ -304,8 +302,7 @@ pub(super) async fn respond_to_direct_message_request(
 }
 
 // POST /social/conversations/{id}/read
-/// A guest may mark only the meeting chat of the room they are in; their read progress stays with their guest
-/// pass.
+/// A guest may mark only the meeting chat of the room they are in.
 pub(super) async fn mark_conversation_read(
     State(state): State<AppState>,
     actor: ChatActor,
@@ -318,30 +315,31 @@ pub(super) async fn mark_conversation_read(
         .select(diesel::dsl::max(conversation_messages::sequence))
         .first(&mut conn)
         .await?;
+    let latest_sequence = latest_sequence.unwrap_or(0);
     let user_id = match &actor {
         ChatActor::User(user) => user.id(),
         ChatActor::Guest(guest) => {
-            state
-                .guest_passes
-                .mark_read(guest, latest_sequence.unwrap_or(0));
+            if mark_guest_read(
+                &mut conn,
+                conversation_id,
+                guest.guest_id(),
+                latest_sequence,
+            )
+            .await?
+            {
+                publish_progress_change(&state, &mut conn, &[conversation_id], None).await?;
+            }
             return Ok(StatusCode::NO_CONTENT);
         }
     };
-    let advanced = mark_read(
-        &mut conn,
-        conversation_id,
-        user_id,
-        latest_sequence.unwrap_or(0),
-    )
-    .await?;
+    let advanced = mark_read(&mut conn, conversation_id, user_id, latest_sequence).await?;
     // Other open sessions of the same user refresh their unread badges, and the senders their message status.
-    let mut recipients = vec![user_id];
-    if advanced {
-        recipients.extend(other_participants(&mut conn, &[conversation_id], user_id).await?);
-    }
     state
         .social_events
-        .publish(recipients, SocialResource::Conversations);
+        .publish([user_id], SocialResource::Conversations);
+    if advanced {
+        publish_progress_change(&state, &mut conn, &[conversation_id], Some(user_id)).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -355,13 +353,17 @@ struct DeliveredConversation {
 /// Records that every message so far in the user's conversations reached one of their devices. Clients report
 /// it whenever the `conversations` live update announces a change, and when they connect, so a message sent
 /// while the user was offline turns delivered once they are back. Delivery progress never moves back.
-/// It covers only the groups the user is a member of and their direct conversations, the conversations they
-/// may read; a meeting chat is not in the list and keeps no delivery progress.
+/// It covers the groups the user is a member of, their direct conversations, and the meeting chats they
+/// received messages in. A guest reports it for the meeting chat of the room they are in, whenever signaling
+/// says that chat changed.
 pub(super) async fn mark_conversations_delivered(
     State(state): State<AppState>,
-    user: CurrentUser,
+    actor: ChatActor,
 ) -> ApiResult<StatusCode> {
-    let user_id = user.id();
+    let user_id = match &actor {
+        ChatActor::User(user) => user.id(),
+        ChatActor::Guest(guest) => return mark_meeting_chat_delivered(&state, guest).await,
+    };
     let mut conn = state.pool.get().await?;
     let delivered: Vec<DeliveredConversation> = sql_query(
         "WITH user_conversations AS (
@@ -369,6 +371,11 @@ pub(super) async fn mark_conversations_delivered(
              UNION
              SELECT id FROM conversations
              WHERE kind = 'direct' AND (direct_user_low_id = $1 OR direct_user_high_id = $1)
+             UNION
+             SELECT messages.conversation_id
+             FROM meeting_message_recipients AS recipients
+             JOIN conversation_messages AS messages ON messages.sequence = recipients.message_sequence
+             WHERE recipients.user_id = $1
          ),
          latest AS (
              SELECT messages.conversation_id, MAX(messages.sequence) AS sequence
@@ -392,10 +399,37 @@ pub(super) async fn mark_conversations_delivered(
             .map(|conversation| conversation.conversation_id)
             .collect::<Vec<_>>();
         // The senders' message status changes.
-        let others = other_participants(&mut conn, &conversation_ids, user_id).await?;
-        state
-            .social_events
-            .publish(others, SocialResource::Conversations);
+        publish_progress_change(&state, &mut conn, &conversation_ids, Some(user_id)).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The guest side of [`mark_conversations_delivered`]: every message so far in their room's meeting chat
+/// reached the guest's device. A room nobody has chatted in yet has no meeting chat, and nothing to deliver.
+async fn mark_meeting_chat_delivered(
+    state: &AppState,
+    guest: &MeetingChatGuest,
+) -> ApiResult<StatusCode> {
+    let mut conn = state.pool.get().await?;
+    let Some(conversation_id) = conversations::table
+        .filter(conversations::meeting_room_id.eq(guest.room_id()))
+        .select(conversations::id)
+        .first::<Uuid>(&mut conn)
+        .await
+        .optional()?
+    else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    let Some(sequence) = conversation_messages::table
+        .filter(conversation_messages::conversation_id.eq(conversation_id))
+        .select(diesel::dsl::max(conversation_messages::sequence))
+        .first::<Option<i64>>(&mut conn)
+        .await?
+    else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    if mark_guest_delivered(&mut conn, conversation_id, guest.guest_id(), sequence).await? {
+        publish_progress_change(state, &mut conn, &[conversation_id], None).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

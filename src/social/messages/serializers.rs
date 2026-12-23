@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::services::MessageAttachmentResponse;
+use crate::social::conversations::services::MessageReceipts;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +40,10 @@ pub(super) struct ConversationMessageResponse {
     pub(super) reply_to: Option<MessageReplyPreview>,
     pub(super) reactions: Vec<MessageReactionSummary>,
     pub(super) attachments: Vec<MessageAttachmentResponse>,
+    /// Set on the reader's own meeting chat messages: the receipts of the people that message went to, which
+    /// replace the conversation's receipts for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) receipts: Option<MessageReceipts>,
 }
 
 #[derive(Debug, Clone, Serialize)]

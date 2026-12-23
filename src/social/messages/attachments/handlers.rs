@@ -133,8 +133,16 @@ pub(super) async fn create_message_with_attachments(
                 ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             }
             let recipients = conversation_participants(conn, conversation_id).await?;
-            let (message, sender_nickname) =
-                insert_message(conn, conversation_id, sender, content, reply_to_sequence).await?;
+            let (message, sender_nickname) = insert_message(
+                conn,
+                app,
+                conversation_id,
+                sender,
+                &recipients,
+                content,
+                reply_to_sequence,
+            )
+            .await?;
             if !attachments.is_empty() {
                 let rows = attachments
                     .iter()

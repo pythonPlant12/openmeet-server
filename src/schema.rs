@@ -141,6 +141,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    conversation_guest_read_states (conversation_id, guest_id) {
+        conversation_id -> Uuid,
+        guest_id -> Uuid,
+        last_delivered_sequence -> Int8,
+        last_read_sequence -> Int8,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     conversation_hidden_states (conversation_id, user_id) {
         conversation_id -> Uuid,
         user_id -> Uuid,
@@ -369,6 +379,7 @@ diesel::joinable!(conversation_message_attachments -> conversation_messages (mes
 diesel::joinable!(chat_segment_conversations -> chat_segments (segment_id));
 diesel::joinable!(chat_segment_conversations -> conversations (conversation_id));
 diesel::joinable!(chat_segments -> users (user_id));
+diesel::joinable!(conversation_guest_read_states -> conversations (conversation_id));
 diesel::joinable!(conversation_hidden_states -> conversations (conversation_id));
 diesel::joinable!(conversation_hidden_states -> users (user_id));
 diesel::joinable!(conversation_pins -> conversations (conversation_id));
@@ -398,6 +409,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     conversation_members,
     conversation_message_attachments,
     conversation_messages,
+    conversation_guest_read_states,
     conversation_hidden_states,
     conversation_pins,
     conversation_read_states,

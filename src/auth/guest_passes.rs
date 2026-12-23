@@ -45,7 +45,6 @@ struct Passes {
 
 struct GuestPass {
     guest: MeetingChatGuest,
-    last_read_sequence: i64,
     messages: Budget,
     uploads: Budget,
 }
@@ -159,7 +158,6 @@ impl GuestPasses {
                 guest_id,
                 name: name.to_string(),
             },
-            last_read_sequence: 0,
             messages: Budget::new(MESSAGE_RATE_LIMIT as u64, MESSAGE_RATE_WINDOW),
             uploads: Budget::new(PASS_UPLOAD_BYTES, UPLOAD_WINDOW),
         };
@@ -190,19 +188,6 @@ impl GuestPasses {
             .by_token
             .get(&hash_token(token))
             .map(|pass| pass.guest.clone())
-    }
-
-    /// The highest sequence the guest has read in their meeting chat, kept with the pass.
-    pub(crate) fn last_read_sequence(&self, guest: &MeetingChatGuest) -> i64 {
-        self.with_pass(guest, |pass| pass.last_read_sequence)
-            .unwrap_or(0)
-    }
-
-    /// Advances the guest's read progress. It never moves back.
-    pub(crate) fn mark_read(&self, guest: &MeetingChatGuest, sequence: i64) {
-        self.with_pass(guest, |pass| {
-            pass.last_read_sequence = pass.last_read_sequence.max(sequence);
-        });
     }
 
     /// Whether the guest's pass is still live: their connection has not left.
@@ -361,18 +346,6 @@ mod tests {
     }
 
     #[test]
-    fn read_progress_stays_with_the_pass_and_never_moves_back() {
-        let passes = GuestPasses::new();
-        let token = passes.issue("room-1", &participant(), "Ada").unwrap();
-        let guest = passes.find(&token).unwrap();
-
-        passes.mark_read(&guest, 12);
-        passes.mark_read(&guest, 5);
-
-        assert_eq!(passes.last_read_sequence(&guest), 12);
-    }
-
-    #[test]
     fn a_room_has_one_message_budget_for_all_its_guests() {
         let passes = GuestPasses::new();
         let guests: Vec<_> = (0..ROOM_MESSAGE_LIMIT / MESSAGE_RATE_LIMIT + 1)
@@ -452,7 +425,6 @@ mod tests {
         assert!(passes.allow_message(&other.unwrap()));
 
         passes.revoke(&participant_id);
-        assert_eq!(passes.last_read_sequence(&guest), 0);
         assert!(!passes.allow_message(&guest));
     }
 }
