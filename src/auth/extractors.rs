@@ -23,6 +23,7 @@ use super::{
 use crate::{
     AppState,
     common::{ApiError, ApiResult},
+    rooms::meetings::services::LiveRoom,
     schema::users,
 };
 
@@ -89,15 +90,18 @@ impl ChatActor {
         }
     }
 
-    /// Checks again that a guest's pass is live and their connection still in the room, for a write that
-    /// commits after a slow request such as an upload, during which the guest may have left. Fails with 401
-    /// like the extractor. A signed-in user always passes.
-    pub(crate) async fn ensure_still_connected(&self, state: &AppState) -> ApiResult<()> {
+    /// Checks again that a guest's pass is live and their connection still in the room (`live`, read for the
+    /// conversation's room just before), for a write that commits after a slow request such as an upload,
+    /// during which the guest may have left. Fails with 401 like the extractor. A signed-in user always passes.
+    /// It waits for nothing, so it may run inside a transaction.
+    pub(crate) fn ensure_still_connected(
+        &self,
+        state: &AppState,
+        live: &LiveRoom,
+    ) -> ApiResult<()> {
         match self {
             Self::User(_) => Ok(()),
-            Self::Guest(guest)
-                if state.guest_passes.is_live(guest) && is_in_room(state, guest).await =>
-            {
+            Self::Guest(guest) if state.guest_passes.is_live(guest) && live.has_guest(guest) => {
                 Ok(())
             }
             Self::Guest(_) => Err(guest_pass_rejection()),

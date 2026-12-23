@@ -22,7 +22,7 @@ use crate::{
     auth::guest_passes::MeetingChatGuest,
     common::{ApiError, ApiResult},
     db::DbPool,
-    rooms::history::services::{connected_users, has_joined},
+    rooms::history::services::has_joined,
     schema::{meeting_room_invitations, meeting_rooms},
     sfu::{participant::Participant, repository::RoomRepository},
     signaling::message::SignalingMessage,
@@ -87,23 +87,113 @@ pub(crate) async fn admit_to_meeting_room(
     Ok(check_password(&room, password).await)
 }
 
+/// Who is in a meeting room's live SFU session at one moment. It is the one answer to "in the room" for the
+/// meeting chat: who may write it, who a message goes to, and who hears of its changes. Reading it takes the
+/// room lock, which can be busy while someone joins, so read it before opening a transaction and pass it in.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveRoom {
+    room_id: String,
+    participants: Vec<Participant>,
+}
+
+impl LiveRoom {
+    /// The room's participants now, holding the room lock only to copy them. A closed room has nobody in it,
+    /// and neither counts a signed-in user the room denies.
+    pub(crate) async fn read(room_repo: &Arc<dyn RoomRepository>, room_id: &str) -> Self {
+        let participants = match room_repo.get_room(room_id).await {
+            Some(room) => {
+                let room = room.read().await;
+                if room.is_revoked() {
+                    Vec::new()
+                } else {
+                    room.participants
+                        .values()
+                        .map(|connection| connection.participant.clone())
+                        .filter(|participant| {
+                            !participant
+                                .user_id
+                                .is_some_and(|user_id| room.is_user_denied(user_id))
+                        })
+                        .collect()
+                }
+            }
+            None => Vec::new(),
+        };
+        Self {
+            room_id: room_id.to_string(),
+            participants,
+        }
+    }
+
+    #[cfg(test)]
+    fn of(room_id: &str, participants: Vec<Participant>) -> Self {
+        Self {
+            room_id: room_id.to_string(),
+            participants,
+        }
+    }
+
+    /// Whether the signed-in user has a connection in this room, which must be `room_id`.
+    pub(crate) fn has_user(&self, room_id: &str, user_id: Uuid) -> bool {
+        self.room_id == room_id
+            && self
+                .participants
+                .iter()
+                .any(|participant| participant.user_id == Some(user_id))
+    }
+
+    /// Whether the guest's connection is in the room their pass is for.
+    pub(crate) fn has_guest(&self, guest: &MeetingChatGuest) -> bool {
+        let guest_id = guest.guest_id().to_string();
+        self.room_id == guest.room_id()
+            && self
+                .participants
+                .iter()
+                .any(|participant| participant.user_id.is_none() && participant.id == guest_id)
+    }
+
+    /// The signed-in people in the room, each once.
+    pub(crate) fn users(&self) -> Vec<Uuid> {
+        let mut seen = HashSet::new();
+        self.participants
+            .iter()
+            .filter_map(|participant| participant.user_id)
+            .filter(|user_id| seen.insert(*user_id))
+            .collect()
+    }
+
+    /// Who a meeting chat message sent now by `sender` goes to: everyone else in the room.
+    pub(crate) fn recipients(&self, sender: MeetingChatPerson) -> Vec<MeetingChatPerson> {
+        recipients_in_room(&self.participants, sender)
+    }
+}
+
 /// The one place that decides who may use a meeting chat: every check of a meeting chat conversation,
 /// its messages, attachments, and read state comes here. Signed-in people may read and write while they are
-/// connected to the room's live session. People who joined the room at least once may read it afterwards, so
-/// meeting history can show it, but only people in the room may write. Fails with 403 otherwise.
+/// in the room's live session (`live`, read for `room_id`). People who joined the room at least once may read
+/// it afterwards, so meeting history can show it, but only people in the room may write. Fails with 403
+/// otherwise.
 pub(crate) async fn authorize_meeting_chat(
     conn: &mut AsyncPgConnection,
+    live: &LiveRoom,
     room_id: &str,
     user_id: Uuid,
     access: ConversationAccess,
 ) -> ApiResult<()> {
-    let is_connected = connected_users(conn, room_id).await?.contains(&user_id);
-    let has_joined = is_connected || has_joined(conn, room_id, user_id).await?;
-    if meeting_chat_allows(access, is_connected, has_joined) {
+    let is_connected = live.has_user(room_id, user_id);
+    let joined_before = is_connected || has_joined(conn, room_id, user_id).await?;
+    if meeting_chat_allows(access, is_connected, joined_before) {
         Ok(())
     } else {
         Err(ApiError::forbidden("Join the meeting to use its chat"))
     }
+}
+
+/// Who creates a room's meeting chat when someone opens it and it has none yet: only a signed-in person
+/// (`opener`, `None` for a guest) who is in the live room. Guests never create one, so a guest pass cannot
+/// make conversations for rooms nobody signed in uses, and a history reader does not create one either.
+pub(crate) fn meeting_chat_creator(opener: Option<Uuid>, in_live_room: bool) -> Option<Uuid> {
+    opener.filter(|_| in_live_room)
 }
 
 /// The guest side of [`authorize_meeting_chat`]: a guest pass is for the meeting chat of one room, and the
@@ -189,26 +279,6 @@ pub(crate) enum MeetingChatPerson {
     Guest(Uuid),
 }
 
-/// Who a meeting chat message sent now by `sender` goes to: everyone else in the room. Reads the SFU room,
-/// which knows who is in it at this moment, and holds its lock only to copy the participants.
-pub(crate) async fn meeting_message_recipients(
-    room_repo: &Arc<dyn RoomRepository>,
-    room_id: &str,
-    sender: MeetingChatPerson,
-) -> Vec<MeetingChatPerson> {
-    let Some(room) = room_repo.get_room(room_id).await else {
-        return Vec::new();
-    };
-    let participants = room
-        .read()
-        .await
-        .participants
-        .values()
-        .map(|connection| connection.participant.clone())
-        .collect::<Vec<_>>();
-    recipients_in_room(&participants, sender)
-}
-
 /// Everyone in the room except the sender, each person once: a signed-in user with several connections counts
 /// once, and screen shares are no one.
 fn recipients_in_room(
@@ -229,17 +299,13 @@ fn recipients_in_room(
         .collect()
 }
 
-/// Who receives the live updates of a meeting chat: the signed-in people connected to the room now.
-pub(crate) async fn meeting_chat_recipients(
-    conn: &mut AsyncPgConnection,
-    room_id: &str,
-) -> QueryResult<Vec<Uuid>> {
-    connected_users(conn, room_id).await
-}
-
-fn meeting_chat_allows(access: ConversationAccess, is_connected: bool, has_joined: bool) -> bool {
+fn meeting_chat_allows(
+    access: ConversationAccess,
+    is_connected: bool,
+    joined_before: bool,
+) -> bool {
     match access {
-        ConversationAccess::Read => is_connected || has_joined,
+        ConversationAccess::Read => is_connected || joined_before,
         ConversationAccess::Write => is_connected,
     }
 }
@@ -446,9 +512,9 @@ async fn is_invited(
 #[cfg(test)]
 mod tests {
     use super::{
-        MeetingChatPerson, MeetingRoomAdmission, PendingGuestUpdates, admission_without_password,
-        authorize_meeting_chat_guest, failed_password_attempts, is_valid_room_id,
-        meeting_chat_allows, recipients_in_room,
+        LiveRoom, MeetingChatPerson, MeetingRoomAdmission, PendingGuestUpdates,
+        admission_without_password, authorize_meeting_chat_guest, failed_password_attempts,
+        is_valid_room_id, meeting_chat_allows, meeting_chat_creator, recipients_in_room,
     };
     use crate::{
         auth::guest_passes::MeetingChatGuest,
@@ -506,6 +572,42 @@ mod tests {
         assert_eq!(recipients.len(), 2);
         assert!(recipients.contains(&MeetingChatPerson::User(user)));
         assert!(recipients.contains(&MeetingChatPerson::Guest(other_guest)));
+    }
+
+    #[test]
+    fn the_live_room_tells_who_is_in_it() {
+        let (user, user_tab, user_screen) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let guest = Uuid::new_v4();
+        let room = LiveRoom::of(
+            "room-1",
+            vec![
+                person(user_tab, Some(user), None),
+                person(user_screen, Some(user), Some(user_tab)),
+                person(guest, None, None),
+            ],
+        );
+
+        assert!(room.has_user("room-1", user));
+        assert!(!room.has_user("room-2", user));
+        assert!(!room.has_user("room-1", Uuid::new_v4()));
+        assert!(room.has_guest(&MeetingChatGuest::for_test("room-1", guest, "Ada")));
+        assert!(!room.has_guest(&MeetingChatGuest::for_test("room-2", guest, "Ada")));
+        assert!(!room.has_guest(&MeetingChatGuest::for_test("room-1", Uuid::new_v4(), "Ada")));
+        assert_eq!(room.users(), vec![user]);
+    }
+
+    #[test]
+    fn guests_never_create_a_meeting_chat() {
+        assert_eq!(meeting_chat_creator(None, true), None);
+        assert_eq!(meeting_chat_creator(None, false), None);
+    }
+
+    #[test]
+    fn only_a_signed_in_person_in_the_live_room_creates_the_meeting_chat() {
+        let user = Uuid::new_v4();
+
+        assert_eq!(meeting_chat_creator(Some(user), true), Some(user));
+        assert_eq!(meeting_chat_creator(Some(user), false), None);
     }
 
     #[test]

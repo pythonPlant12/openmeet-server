@@ -6,24 +6,6 @@ use uuid::Uuid;
 
 use crate::schema::{call_read_states, meeting_participants, meeting_sessions};
 
-/// The signed-in users connected to the room's live session now, each once. Empty when the room is not
-/// live. The recorder writes joins and leaves a moment after they happen; see `MeetingRecorder::settled`.
-pub(crate) async fn connected_users(
-    conn: &mut AsyncPgConnection,
-    room_id: &str,
-) -> QueryResult<Vec<Uuid>> {
-    meeting_participants::table
-        .inner_join(meeting_sessions::table)
-        .filter(meeting_sessions::sfu_room_id.eq(room_id))
-        .filter(meeting_sessions::ended_at.is_null())
-        .filter(meeting_participants::left_at.is_null())
-        .filter(meeting_participants::user_id.is_not_null())
-        .select(meeting_participants::user_id.assume_not_null())
-        .distinct()
-        .load(conn)
-        .await
-}
-
 /// Whether the user joined any session of the room, live or ended.
 pub(crate) async fn has_joined(
     conn: &mut AsyncPgConnection,
