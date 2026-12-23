@@ -16,7 +16,10 @@ use uuid::Uuid;
 
 use super::{
     models::{Friendship, NewFriendship},
-    serializers::{CreateFriendRequest, FriendRequestItem, FriendSummary, FriendsResponse},
+    serializers::{
+        CreateFriendRequest, FriendRequestItem, FriendSummary, FriendsResponse,
+        OutgoingFriendRequest,
+    },
     services::{FRIENDSHIP_ACCEPTED, FRIENDSHIP_PENDING},
 };
 use crate::{
@@ -92,6 +95,7 @@ pub(super) async fn list_friends(
 
     let mut friends = Vec::new();
     let mut incoming_requests = Vec::new();
+    let mut outgoing_requests = Vec::new();
     for relationship in relationships {
         let related_id = other_user(&relationship, user_id);
         let Some((mut user, status)) = users_by_id.get(&related_id).cloned() else {
@@ -129,12 +133,19 @@ pub(super) async fn list_friends(
                 user,
                 created_at: relationship.created_at,
             });
+        } else {
+            outgoing_requests.push(OutgoingFriendRequest {
+                id: relationship.id,
+                user_id: related_id,
+                created_at: relationship.created_at,
+            });
         }
     }
 
     Ok(Json(FriendsResponse {
         friends,
         incoming_requests,
+        outgoing_requests,
     }))
 }
 

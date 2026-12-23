@@ -20,22 +20,28 @@ use super::{
         MeetingRoomSettingsRequest, PasswordRequest,
     },
     services::{
-        MeetingRoomAdmission, admission_for, admit_to_meeting_room, find_room, is_eligible,
-        is_valid_room_id,
+        LiveRoom, MeetingRoomAdmission, admission_for, admit_to_meeting_room,
+        authorize_meeting_chat, authorize_meeting_chat_guest, find_room, is_eligible,
+        is_valid_room_id, meeting_chat_creator, notify_meeting_chat_guests,
     },
 };
 use crate::{
     AppState,
     auth::{
-        CurrentUser,
+        ChatActor, CurrentUser,
         models::DELETED_USER_ID,
         permissions::services::{Permission, require_permission},
     },
     common::{ApiError, ApiResult},
     schema::{
-        meeting_participants, meeting_room_invitations, meeting_rooms, meeting_sessions, users,
+        call_sessions, meeting_participants, meeting_room_invitations, meeting_rooms,
+        meeting_sessions, users,
     },
     social::{
+        conversations::services::{
+            ConversationAccess, ConversationResponse, guest_conversation, meeting_chat,
+            user_conversation,
+        },
         events::services::SocialResource,
         groups::services::{GroupAccessPolicy, hash_group_password},
         notifications::services::create_notification,
@@ -70,6 +76,63 @@ pub(super) async fn create_meeting_room(
     access_response(&mut conn, &room_id, Some(user_id))
         .await
         .map(Json)
+}
+
+// POST /social/meeting-rooms/{room_id}/chat
+/// The meeting chat of the room, for people in the room (signed-in or guests) and, read-only, for signed-in
+/// people who joined it before (meeting history). Only a signed-in person in the live room creates it on first
+/// use; anyone else gets 404 while the room has none. Its messages go through the conversation routes, which
+/// check access. A guest may open only the meeting chat of the room they are in.
+pub(super) async fn open_meeting_chat(
+    State(state): State<AppState>,
+    actor: ChatActor,
+    Path(room_id): Path<String>,
+) -> ApiResult<Json<ConversationResponse>> {
+    validate_room_id(&room_id)?;
+    if let ChatActor::Guest(guest) = &actor {
+        authorize_meeting_chat_guest(&room_id, guest)?;
+    }
+    let live = LiveRoom::read(&state.room_repo, &room_id).await;
+    let mut conn = state.pool.get().await?;
+    // Authorized before anything about the room is revealed, such as whether it is a call's.
+    if let ChatActor::User(user) = &actor {
+        authorize_meeting_chat(
+            &mut conn,
+            &live,
+            &room_id,
+            user.id(),
+            ConversationAccess::Read,
+        )
+        .await?;
+    }
+    let is_call_room = diesel::select(diesel::dsl::exists(
+        call_sessions::table.filter(call_sessions::sfu_room_id.eq(&room_id)),
+    ))
+    .get_result::<bool>(&mut conn)
+    .await?;
+    if is_call_room {
+        return Err(ApiError::not_found(
+            "A call uses the chat of its conversation",
+        ));
+    }
+    let opener = actor.user_id();
+    let creator = meeting_chat_creator(
+        opener,
+        opener.is_some_and(|user_id| live.has_user(&room_id, user_id)),
+    );
+    let (chat, created) = meeting_chat(&mut conn, &room_id, creator)
+        .await?
+        .ok_or_else(|| ApiError::not_found("This meeting has no chat yet"))?;
+    if created {
+        // Guests already in the room open it now.
+        notify_meeting_chat_guests(&state.room_repo, &room_id, chat.id);
+    }
+    match &actor {
+        ChatActor::User(user) => Ok(Json(
+            user_conversation(&mut conn, &live, chat.id, user.id()).await?,
+        )),
+        ChatActor::Guest(guest) => Ok(Json(guest_conversation(&mut conn, chat.id, guest).await?)),
+    }
 }
 
 // GET /social/meeting-rooms/{room_id}

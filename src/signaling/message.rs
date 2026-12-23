@@ -1,52 +1,26 @@
+use crate::sfu::simulcast::Layer;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatMessagePayload {
-    /// Room-scoped, increasing ID that replies and reactions refer to.
-    #[serde(default)]
-    pub id: u64,
-    pub participant_id: String,
-    pub participant_name: String,
-    pub message: String,
-    pub timestamp: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<ChatReplyPreview>,
-    #[serde(default)]
-    pub reactions: Vec<ChatMessageReaction>,
+/// The video a receiver wants of one participant's camera or screen share: a simulcast layer, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiveLayer {
+    High,
+    Medium,
+    Low,
+    Off,
 }
 
-impl ChatMessagePayload {
-    pub fn into_signaling_message(self) -> SignalingMessage {
-        SignalingMessage::ChatMessage {
-            id: self.id,
-            participant_id: self.participant_id,
-            participant_name: self.participant_name,
-            message: self.message,
-            timestamp: self.timestamp,
-            reply_to_id: None,
-            reply_to: self.reply_to,
-            reactions: self.reactions,
+impl ReceiveLayer {
+    /// The layer to forward; `None` forwards no video.
+    pub fn target(self) -> Option<Layer> {
+        match self {
+            Self::High => Some(Layer::High),
+            Self::Medium => Some(Layer::Medium),
+            Self::Low => Some(Layer::Low),
+            Self::Off => None,
         }
     }
-}
-
-/// Short quote of the message a chat message replies to.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatReplyPreview {
-    pub id: u64,
-    pub participant_id: String,
-    pub participant_name: String,
-    pub message: String,
-}
-
-/// Everyone who reacted to a chat message with one emoji, in the order the emoji was first used.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ChatMessageReaction {
-    pub emoji: String,
-    pub participant_ids: Vec<String>,
 }
 
 /// Messages sent between client and server for WebRTC signaling
@@ -85,6 +59,10 @@ pub enum SignalingMessage {
     Joined {
         participant_id: String,
         participant_name: String,
+        /// A guest in a meeting room gets the guest pass of the room's meeting chat, sent as
+        /// `Authorization: Guest <token>`. It ends when this connection leaves the room.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_chat_token: Option<String>,
     },
 
     /// WebRTC offer from client to server (or server to client)
@@ -134,35 +112,6 @@ pub enum SignalingMessage {
         video_enabled: bool,
     },
 
-    /// Chat message from a participant. Clients send `replyToId`; the server fills in the ID, the
-    /// reply quote, and reactions.
-    #[serde(rename_all = "camelCase")]
-    ChatMessage {
-        #[serde(default)]
-        id: u64,
-        participant_id: String,
-        participant_name: String,
-        message: String,
-        timestamp: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reply_to_id: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reply_to: Option<ChatReplyPreview>,
-        #[serde(default)]
-        reactions: Vec<ChatMessageReaction>,
-    },
-
-    /// Client adds its reaction to a chat message, or removes it when it already reacted with the emoji.
-    #[serde(rename_all = "camelCase")]
-    ChatReaction { message_id: u64, emoji: String },
-
-    /// Server sends the full reaction list of a chat message after it changes.
-    #[serde(rename_all = "camelCase")]
-    ChatReactionsChanged {
-        message_id: u64,
-        reactions: Vec<ChatMessageReaction>,
-    },
-
     /// Client mutes another participant's microphone for everyone. Only that participant can unmute.
     #[serde(rename_all = "camelCase")]
     MuteParticipant { target_id: String },
@@ -174,9 +123,19 @@ pub enum SignalingMessage {
         participant_name: String,
     },
 
-    /// Existing messages sent to a participant when they join
+    /// Client chooses the video it receives of another participant's camera or screen share (a screen share is its
+    /// own participant). It changes only this client's forwarding, from the next keyframe of the new layer; audio
+    /// is not affected. The choice lasts until either participant leaves.
     #[serde(rename_all = "camelCase")]
-    ChatHistory { messages: Vec<ChatMessagePayload> },
+    SetReceiveLayer {
+        target_id: String,
+        layer: ReceiveLayer,
+    },
+
+    /// Server tells the guests in a room that its meeting chat changed, so they reload it. Signed-in people
+    /// learn it from their social events.
+    #[serde(rename_all = "camelCase")]
+    MeetingChatChanged { conversation_id: uuid::Uuid },
 
     /// Error message from server
     Error { message: String },
@@ -204,13 +163,13 @@ mod tests {
     #[test]
     fn test_authenticate_message_uses_camel_case() {
         let msg = SignalingMessage::Authenticate {
-            protocol_version: 2,
+            protocol_version: 3,
             access_token: None,
         };
 
         assert_eq!(
             serde_json::to_string(&msg).unwrap(),
-            r#"{"type":"authenticate","protocolVersion":2,"accessToken":null}"#
+            r#"{"type":"authenticate","protocolVersion":3,"accessToken":null}"#
         );
     }
 
@@ -229,67 +188,78 @@ mod tests {
     }
 
     #[test]
-    fn test_serialize_chat_history() {
-        let msg = SignalingMessage::ChatHistory {
-            messages: vec![ChatMessagePayload {
-                id: 7,
-                participant_id: "peer123".to_string(),
-                participant_name: "Alice".to_string(),
-                message: "Welcome".to_string(),
-                timestamp: 1234,
-                reply_to: None,
-                reactions: vec![ChatMessageReaction {
-                    emoji: "👍".to_string(),
-                    participant_ids: vec!["peer456".to_string()],
-                }],
-            }],
+    fn test_joined_carries_a_guest_pass_only_for_guests() {
+        let member = SignalingMessage::Joined {
+            participant_id: "peer1".to_string(),
+            participant_name: "Ada".to_string(),
+            guest_chat_token: None,
+        };
+        let guest = SignalingMessage::Joined {
+            participant_id: "peer2".to_string(),
+            participant_name: "Bob".to_string(),
+            guest_chat_token: Some("secret".to_string()),
         };
 
-        let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(
-            json,
-            r#"{"type":"chatHistory","messages":[{"id":7,"participantId":"peer123","participantName":"Alice","message":"Welcome","timestamp":1234,"reactions":[{"emoji":"👍","participantIds":["peer456"]}]}]}"#
+            serde_json::to_string(&member).unwrap(),
+            r#"{"type":"joined","participantId":"peer1","participantName":"Ada"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&guest).unwrap(),
+            r#"{"type":"joined","participantId":"peer2","participantName":"Bob","guestChatToken":"secret"}"#
         );
     }
 
     #[test]
-    fn test_deserialize_legacy_and_reply_chat_messages() {
-        let legacy = r#"{"type":"chatMessage","participantId":"","participantName":"","message":"Hi","timestamp":0}"#;
-        let reply = r#"{"type":"chatMessage","participantId":"","participantName":"","message":"Yes","timestamp":0,"replyToId":3}"#;
+    fn test_meeting_chat_changed_uses_camel_case() {
+        let message = SignalingMessage::MeetingChatChanged {
+            conversation_id: uuid::Uuid::nil(),
+        };
 
-        assert!(matches!(
-            serde_json::from_str::<SignalingMessage>(legacy).unwrap(),
-            SignalingMessage::ChatMessage {
-                id: 0,
-                reply_to_id: None,
-                ..
-            }
-        ));
-        assert!(matches!(
-            serde_json::from_str::<SignalingMessage>(reply).unwrap(),
-            SignalingMessage::ChatMessage {
-                reply_to_id: Some(3),
-                ..
-            }
-        ));
+        assert_eq!(
+            serde_json::to_string(&message).unwrap(),
+            r#"{"type":"meetingChatChanged","conversationId":"00000000-0000-0000-0000-000000000000"}"#
+        );
     }
 
     #[test]
-    fn test_chat_reaction_messages_use_camel_case() {
-        let reaction: SignalingMessage =
-            serde_json::from_str(r#"{"type":"chatReaction","messageId":4,"emoji":"🎉"}"#).unwrap();
-        assert!(matches!(
-            reaction,
-            SignalingMessage::ChatReaction { message_id: 4, .. }
-        ));
+    fn test_the_chat_over_signaling_is_gone() {
+        for json in [
+            r#"{"type":"chatMessage","participantId":"","participantName":"","message":"Hi","timestamp":0}"#,
+            r#"{"type":"chatReaction","messageId":4,"emoji":"🎉"}"#,
+            r#"{"type":"chatHistory","messages":[]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SignalingMessage>(json).is_err(),
+                "{json}"
+            );
+        }
+    }
 
-        let changed = SignalingMessage::ChatReactionsChanged {
-            message_id: 4,
-            reactions: Vec::new(),
-        };
-        assert_eq!(
-            serde_json::to_string(&changed).unwrap(),
-            r#"{"type":"chatReactionsChanged","messageId":4,"reactions":[]}"#
+    #[test]
+    fn test_set_receive_layer_names_a_layer_or_off() {
+        for (layer, target) in [
+            ("high", Some(Layer::High)),
+            ("medium", Some(Layer::Medium)),
+            ("low", Some(Layer::Low)),
+            ("off", None),
+        ] {
+            let json =
+                format!(r#"{{"type":"setReceiveLayer","targetId":"peer2","layer":"{layer}"}}"#);
+            let message: SignalingMessage = serde_json::from_str(&json).unwrap();
+            match message {
+                SignalingMessage::SetReceiveLayer { target_id, layer } => {
+                    assert_eq!(target_id, "peer2");
+                    assert_eq!(layer.target(), target);
+                }
+                _ => panic!("Wrong message type"),
+            }
+        }
+        assert!(
+            serde_json::from_str::<SignalingMessage>(
+                r#"{"type":"setReceiveLayer","targetId":"peer2","layer":"auto"}"#
+            )
+            .is_err()
         );
     }
 

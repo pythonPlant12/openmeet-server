@@ -15,6 +15,8 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionCapability;
+use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
 use webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver;
 use webrtc::track::track_remote::TrackRemote;
 
@@ -103,6 +105,20 @@ impl SfuPeerConnection {
         // Create media engine with default codecs
         let mut media_engine = MediaEngine::default();
         media_engine.register_default_codecs()?;
+        // Simulcast layers arrive without a=ssrc lines; the SFU tells them apart by these RTP header extensions.
+        for uri in [
+            webrtc::sdp::extmap::SDES_MID_URI,
+            webrtc::sdp::extmap::SDES_RTP_STREAM_ID_URI,
+            webrtc::sdp::extmap::SDES_REPAIR_RTP_STREAM_ID_URI,
+        ] {
+            media_engine.register_header_extension(
+                RTCRtpHeaderExtensionCapability {
+                    uri: uri.to_owned(),
+                },
+                RTPCodecType::Video,
+                None,
+            )?;
+        }
 
         // Create interceptor registry with default interceptors
         // This enables NACK (retransmission) and PLI (keyframe request) handling
@@ -301,17 +317,26 @@ impl SfuPeerConnection {
         Arc::clone(&self.peer_connection)
     }
 
-    /// Set up handler for incoming tracks (media from client)
+    /// Set up handler for incoming tracks (media from client). The handler gets the peer connection the
+    /// track arrived on. It must not capture that connection itself: the peer connection stores the
+    /// handler, so a captured `Arc` is a cycle that keeps the closed connection and its UDP sockets alive.
     pub fn on_track<F>(&self, handler: F)
     where
-        F: Fn(Arc<TrackRemote>, Arc<RTCRtpReceiver>) + Send + Sync + 'static,
+        F: Fn(Arc<TrackRemote>, Arc<RTCRtpReceiver>, Arc<RTCPeerConnection>)
+            + Send
+            + Sync
+            + 'static,
     {
         let handler = Arc::new(handler);
+        let peer_connection = Arc::downgrade(&self.peer_connection);
         self.peer_connection
             .on_track(Box::new(move |track, receiver, _transceiver| {
                 let handler = Arc::clone(&handler);
+                let peer_connection = peer_connection.upgrade();
                 Box::pin(async move {
-                    handler(track, receiver);
+                    if let Some(peer_connection) = peer_connection {
+                        handler(track, receiver, peer_connection);
+                    }
                 })
             }));
     }
@@ -332,6 +357,22 @@ impl SfuPeerConnection {
     }
 }
 
+/// Closes the connection when its last owner goes away without `close()`, for example a join task that is
+/// aborted before the participant reaches the room. webrtc-rs releases the ICE sockets only after close.
+impl Drop for SfuPeerConnection {
+    fn drop(&mut self) {
+        let peer_connection = Arc::clone(&self.peer_connection);
+        if peer_connection.connection_state() == RTCPeerConnectionState::Closed {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = peer_connection.close().await;
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +386,119 @@ mod tests {
         let pc = result.unwrap();
         let pc_lock = pc.lock().await;
         assert_eq!(pc_lock.participant_id(), "test-participant");
+    }
+
+    /// Peer connection that binds its ICE sockets in `ports`, with no STUN or TURN server.
+    async fn sfu_in_port_range(ports: (u16, u16)) -> Arc<Mutex<SfuPeerConnection>> {
+        let config = PeerConnectionConfig {
+            ice_servers: vec![],
+            public_ip: None,
+            udp_port_range: Some(ports),
+        };
+        SfuPeerConnection::new("test-participant".to_string(), config)
+            .await
+            .unwrap()
+    }
+
+    /// Answers a browser-like offer, so the SFU gathers its candidates and binds their UDP sockets.
+    async fn answer_offer(sfu: &Arc<Mutex<SfuPeerConnection>>) -> Arc<RTCPeerConnection> {
+        let mut media_engine = MediaEngine::default();
+        media_engine.register_default_codecs().unwrap();
+        let client = Arc::new(
+            APIBuilder::new()
+                .with_media_engine(media_engine)
+                .build()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .unwrap(),
+        );
+        client
+            .add_transceiver_from_kind(RTPCodecType::Audio, None)
+            .await
+            .unwrap();
+        let offer = client.create_offer(None).await.unwrap();
+        client.set_local_description(offer.clone()).await.unwrap();
+
+        let sfu = sfu.lock().await;
+        let mut gathered = sfu.get_peer_connection().gathering_complete_promise().await;
+        sfu.set_remote_description(offer.sdp, "offer")
+            .await
+            .unwrap();
+        sfu.create_answer().await.unwrap();
+        let _ = gathered.recv().await;
+        client
+    }
+
+    fn bound_ports((min, max): (u16, u16)) -> Vec<u16> {
+        (min..=max)
+            .filter(|port| std::net::UdpSocket::bind(("0.0.0.0", *port)).is_err())
+            .collect()
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        condition()
+    }
+
+    /// Completes the handshake that `answer_offer` started and waits until the SFU side is connected.
+    async fn connect(sfu: &Arc<Mutex<SfuPeerConnection>>, client: &RTCPeerConnection) {
+        // DTLS needs a rustls crypto provider; the server installs the same one in main.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let peer_connection = sfu.lock().await.get_peer_connection();
+        let answer = peer_connection.local_description().await.unwrap();
+        client.set_remote_description(answer).await.unwrap();
+        assert!(
+            wait_until(|| peer_connection.connection_state() == RTCPeerConnectionState::Connected)
+                .await,
+            "the SFU peer connection did not connect"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_track_handler_does_not_keep_its_closed_peer_connection_and_sockets() {
+        // Below the Linux and macOS ephemeral ranges, so no other test socket lands here.
+        let ports = (31700, 31719);
+        let sfu = sfu_in_port_range(ports).await;
+        sfu.lock()
+            .await
+            .on_track(|_track, _receiver, _peer_connection| {});
+        let client = answer_offer(&sfu).await;
+        // A connected peer connection keeps its selected pair's socket after close() until it is dropped.
+        connect(&sfu, &client).await;
+        assert!(!bound_ports(ports).is_empty(), "gathering binds a socket");
+
+        let peer_connection = Arc::downgrade(&sfu.lock().await.get_peer_connection());
+        sfu.lock().await.close().await.unwrap();
+        drop(sfu);
+        client.close().await.unwrap();
+
+        assert!(
+            wait_until(|| peer_connection.upgrade().is_none()).await,
+            "the closed peer connection is still referenced"
+        );
+        assert!(wait_until(|| bound_ports(ports).is_empty()).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_last_owner_closes_the_peer_connection() {
+        let ports = (31720, 31739);
+        let sfu = sfu_in_port_range(ports).await;
+        let client = answer_offer(&sfu).await;
+        let peer_connection = sfu.lock().await.get_peer_connection();
+
+        // A join cancelled before the participant reached the room drops its connection without close().
+        drop(sfu);
+
+        assert!(
+            wait_until(|| peer_connection.connection_state() == RTCPeerConnectionState::Closed)
+                .await
+        );
+        client.close().await.unwrap();
     }
 
     #[tokio::test]

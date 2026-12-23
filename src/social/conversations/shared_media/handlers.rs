@@ -22,10 +22,12 @@ use crate::{
     common::{ApiError, ApiResult},
     schema::{conversation_message_attachments as attachments, conversation_messages as messages},
     social::{
-        conversations::services::authorize_conversation_access,
+        conversations::services::{authorize_conversation_read, conversation_live_room},
         messages::{
             models::ConversationMessageAttachment,
-            services::{MessageAttachmentResponse, VoiceMessageDetails, attachment_url},
+            services::{
+                MessageAttachmentResponse, VoiceMessageDetails, attachment_url, sender_key,
+            },
         },
     },
 };
@@ -80,7 +82,8 @@ pub(super) async fn list_shared_media(
 ) -> ApiResult<Json<SharedMediaPage>> {
     let limit = validate_page(&query)?;
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user.id()).await?;
+    let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
+    authorize_conversation_read(&mut conn, &live, conversation_id, user.id()).await?;
 
     let before = query.before.unwrap_or(i64::MAX);
     let page = match attachment_condition(query.kind) {
@@ -119,33 +122,37 @@ async fn attachment_page(
         });
     }
 
-    let rows: Vec<(ConversationMessageAttachment, (Uuid, String, DateTime<Utc>))> =
-        attachments::table
-            .inner_join(messages::table)
-            .filter(messages::conversation_id.eq(conversation_id))
-            .filter(attachments::message_sequence.eq_any(&sequences))
-            .filter(sql::<Bool>(condition))
-            .order((
-                messages::sequence.desc(),
-                attachments::created_at.asc(),
-                attachments::id.asc(),
-            ))
-            .select((
-                ConversationMessageAttachment::as_select(),
-                (
-                    messages::sender_id,
-                    messages::sender_name,
-                    messages::created_at,
-                ),
-            ))
-            .load(conn)
-            .await?;
+    let rows: Vec<(
+        ConversationMessageAttachment,
+        (Option<Uuid>, Option<Uuid>, String, DateTime<Utc>),
+    )> = attachments::table
+        .inner_join(messages::table)
+        .filter(messages::conversation_id.eq(conversation_id))
+        .filter(attachments::message_sequence.eq_any(&sequences))
+        .filter(sql::<Bool>(condition))
+        .order((
+            messages::sequence.desc(),
+            attachments::created_at.asc(),
+            attachments::id.asc(),
+        ))
+        .select((
+            ConversationMessageAttachment::as_select(),
+            (
+                messages::sender_id,
+                messages::sender_guest_id,
+                messages::sender_name,
+                messages::created_at,
+            ),
+        ))
+        .load(conn)
+        .await?;
     let items = rows
         .into_iter()
         .map(
-            |(attachment, (sender_id, sender_name, created_at))| SharedMediaItem {
+            |(attachment, (sender_id, sender_guest_id, sender_name, created_at))| SharedMediaItem {
                 sequence: attachment.message_sequence,
-                sender_id,
+                sender_id: sender_key(sender_id, sender_guest_id),
+                sender_is_guest: sender_id.is_none(),
                 sender_name,
                 created_at,
                 attachment: Some(MessageAttachmentResponse {
@@ -172,7 +179,14 @@ async fn link_page(
     before: i64,
     limit: i64,
 ) -> ApiResult<SharedMediaPage> {
-    let mut rows: Vec<(i64, Uuid, String, DateTime<Utc>, String)> = messages::table
+    let mut rows: Vec<(
+        i64,
+        Option<Uuid>,
+        Option<Uuid>,
+        String,
+        DateTime<Utc>,
+        String,
+    )> = messages::table
         .filter(messages::conversation_id.eq(conversation_id))
         .filter(messages::sequence.lt(before))
         .filter(sql::<Bool>(HAS_LINK))
@@ -181,6 +195,7 @@ async fn link_page(
         .select((
             messages::sequence,
             messages::sender_id,
+            messages::sender_guest_id,
             messages::sender_name,
             messages::created_at,
             messages::content,
@@ -196,13 +211,16 @@ async fn link_page(
     let items = rows
         .into_iter()
         .map(
-            |(sequence, sender_id, sender_name, created_at, content)| SharedMediaItem {
-                sequence,
-                sender_id,
-                sender_name,
-                created_at,
-                attachment: None,
-                content: Some(content),
+            |(sequence, sender_id, sender_guest_id, sender_name, created_at, content)| {
+                SharedMediaItem {
+                    sequence,
+                    sender_id: sender_key(sender_id, sender_guest_id),
+                    sender_is_guest: sender_id.is_none(),
+                    sender_name,
+                    created_at,
+                    attachment: None,
+                    content: Some(content),
+                }
             },
         )
         .collect();
@@ -226,7 +244,8 @@ pub(super) async fn shared_media_counts(
     Path(conversation_id): Path<Uuid>,
 ) -> ApiResult<Json<SharedMediaCounts>> {
     let mut conn = state.pool.get().await?;
-    authorize_conversation_access(&mut conn, conversation_id, user.id()).await?;
+    let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
+    authorize_conversation_read(&mut conn, &live, conversation_id, user.id()).await?;
 
     let mut counts = HashMap::new();
     for kind in [

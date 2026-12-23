@@ -15,7 +15,7 @@ use std::sync::Arc;
 use axum::{Router, routing::get};
 use metrics_exporter_prometheus::PrometheusHandle;
 
-use auth::{GoogleVerifier, JwtConfig};
+use auth::{GoogleVerifier, GuestPasses, JwtConfig};
 use common::http::{cors_layer, with_request_tracing};
 use db::DbPool;
 use email::EmailService;
@@ -38,6 +38,8 @@ pub struct AppState {
     pub email: EmailService,
     /// `None` when `GOOGLE_CLIENT_ID` is not set; Google sign-in then answers 503.
     pub google: Option<GoogleVerifier>,
+    /// The meeting chat passes of connected guests, issued and revoked by signaling.
+    pub guest_passes: GuestPasses,
 }
 
 impl axum::extract::FromRef<AppState> for Arc<dyn RoomRepository> {

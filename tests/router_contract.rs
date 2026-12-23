@@ -20,12 +20,15 @@ use uuid::Uuid;
 
 use openmeet_server::{
     AppState,
-    auth::JwtConfig,
+    auth::{GuestPasses, JwtConfig},
     build_router,
     db::create_pool,
     email::{EmailRenderer, EmailService, LogTransport},
     rooms::MeetingRecorder,
-    sfu::repository::InMemoryRoomRepository,
+    sfu::{
+        participant::{Participant, ParticipantConnection},
+        repository::{InMemoryRoomRepository, RoomRepository},
+    },
     social::SocialEventHub,
     storage::{ObjectStorage, StoredObject},
 };
@@ -58,6 +61,10 @@ fn jwt() -> JwtConfig {
 }
 
 fn test_router() -> Router {
+    test_router_with(GuestPasses::new(), Arc::new(InMemoryRoomRepository::new()))
+}
+
+fn test_router_with(guest_passes: GuestPasses, room_repo: Arc<InMemoryRoomRepository>) -> Router {
     captured_logs();
     let pool = create_pool(UNREACHABLE_DATABASE_URL);
     let social_events = SocialEventHub::new();
@@ -65,7 +72,7 @@ fn test_router() -> Router {
     build_router(AppState {
         pool,
         jwt: jwt(),
-        room_repo: Arc::new(InMemoryRoomRepository::new()),
+        room_repo,
         metrics_handle: PrometheusBuilder::new().build_recorder().handle(),
         enforce_room_access: false,
         object_storage: Arc::new(FakeObjectStorage),
@@ -77,6 +84,7 @@ fn test_router() -> Router {
         ),
         // Google sign-in is off, as when GOOGLE_CLIENT_ID is not set.
         google: None,
+        guest_passes,
     })
 }
 
@@ -186,6 +194,7 @@ fn signed_in_routes() -> Vec<Route> {
         post(format!("/social/friends/{id}/accept"), "{}"),
         get("/social/users?query=ada"),
         get(format!("/social/users/{id}/profile")),
+        get("/social/users/by-nickname/ada/profile"),
         get(format!("/social/users/{id}/avatar")),
         get("/social/me/profile"),
         patch("/social/me/profile", "{}"),
@@ -223,6 +232,7 @@ fn signed_in_routes() -> Vec<Route> {
             format!("/social/meeting-rooms/{room}/invitations"),
             r#"{"userId":"00000000-0000-0000-0000-000000000001"}"#,
         ),
+        post(format!("/social/meeting-rooms/{room}/chat"), "{}"),
         // Link previews and GIFs.
         get("/social/link-previews?url=https%3A%2F%2Fexample.com"),
         get("/social/link-previews/image?url=https%3A%2F%2Fexample.com"),
@@ -230,6 +240,7 @@ fn signed_in_routes() -> Vec<Route> {
         get("/social/gifs/abc123/image"),
         // Conversations and groups.
         get("/social/conversations"),
+        get(format!("/social/conversations/{id}")),
         get("/social/conversations/groups"),
         post(
             "/social/conversations/groups",
@@ -707,6 +718,7 @@ async fn database_failures_return_the_shared_500_body() {
         delete(format!("/admin/users/{id}")),
         get("/social/users?query=ada"),
         get(format!("/social/users/{id}/profile")),
+        get("/social/users/by-nickname/ada/profile"),
         get(format!("/social/users/{id}/avatar")),
         get("/social/me/profile"),
         patch("/social/me/profile", "{}"),
@@ -854,6 +866,22 @@ async fn friend_requests_need_an_email_or_a_user_id() {
 
 /// The upload is checked before the database, so a request without an avatar file never reaches it.
 #[tokio::test]
+async fn profiles_by_an_invalid_nickname_are_not_found() {
+    let router = test_router();
+    let token = access_token();
+
+    // A nickname that no account can have is unknown without a database lookup.
+    for path in [
+        "/social/users/by-nickname/ab/profile",
+        "/social/users/by-nickname/not-a-nickname/profile",
+    ] {
+        let response = send(&router, request(&get(path), Some(&token))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(body_text(response).await, "User not found", "{path}");
+    }
+}
+
+#[tokio::test]
 async fn avatar_uploads_need_an_avatar_file() {
     let router = test_router();
     let route = multipart("/social/me/profile/avatar");
@@ -888,6 +916,7 @@ async fn room_history_routes_refuse_invalid_room_ids() {
     for route in [
         get("/social/meeting-sessions/rooms/bad.room/summary"),
         get("/social/meeting-sessions/rooms/bad.room/presence"),
+        post("/social/meeting-rooms/bad.room/chat", "{}"),
     ] {
         let response = send(&router, request(&route, Some(&token))).await;
         let what = describe(&route);
@@ -1011,4 +1040,189 @@ async fn error_logs_carry_the_request_id_method_and_route() {
         .unwrap_or_else(|| panic!("no error log line carries the request ID:\n{output}"));
     assert!(line.contains("method=GET"), "{line}");
     assert!(line.contains("route=/social/badges"), "{line}");
+}
+
+const GUEST_ROOM: &str = "guest-room";
+
+/// A router with one guest connected to `GUEST_ROOM`, and that guest's pass.
+async fn router_with_connected_guest() -> (
+    Router,
+    GuestPasses,
+    Arc<InMemoryRoomRepository>,
+    String,
+    String,
+) {
+    let guest_passes = GuestPasses::new();
+    let room_repo = Arc::new(InMemoryRoomRepository::new());
+    let participant_id = Uuid::new_v4().to_string();
+    room_repo.create_room(GUEST_ROOM.to_string()).await.unwrap();
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    room_repo
+        .get_room(GUEST_ROOM)
+        .await
+        .unwrap()
+        .write()
+        .await
+        .add_participant(ParticipantConnection::new(
+            Participant::new(participant_id.clone(), "Guest Ada".to_string()),
+            sender,
+        ));
+    let token = guest_passes
+        .issue(GUEST_ROOM, &participant_id, "Guest Ada")
+        .unwrap();
+    let router = test_router_with(guest_passes.clone(), Arc::clone(&room_repo));
+    (router, guest_passes, room_repo, participant_id, token)
+}
+
+fn guest_request(route: &Route, token: &str) -> Request<Body> {
+    let mut request = request(route, None);
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Guest {token}")).unwrap(),
+    );
+    request
+}
+
+/// The only routes a guest pass opens: what a meeting chat needs.
+fn meeting_chat_routes(conversation_id: Uuid) -> Vec<Route> {
+    let other = Uuid::new_v4();
+    vec![
+        post(format!("/social/meeting-rooms/{GUEST_ROOM}/chat"), "{}"),
+        get(format!("/social/conversations/{conversation_id}")),
+        get(format!("/social/conversations/{conversation_id}/messages")),
+        post(
+            format!("/social/conversations/{conversation_id}/messages"),
+            r#"{"content":"hello"}"#,
+        ),
+        multipart(format!(
+            "/social/conversations/{conversation_id}/messages/attachments"
+        )),
+        get(format!(
+            "/social/conversations/{conversation_id}/attachments/{other}"
+        )),
+        post(
+            format!("/social/conversations/{conversation_id}/read"),
+            "{}",
+        ),
+        post("/social/conversations/delivered", "{}"),
+    ]
+}
+
+fn is_meeting_chat_route(route: &Route) -> bool {
+    meeting_chat_routes(Uuid::nil()).iter().any(|chat_route| {
+        chat_route.method == route.method && path_shape(&chat_route.path) == path_shape(&route.path)
+    })
+}
+
+/// A path with its UUIDs and the contract room replaced, so routes compare by shape.
+fn path_shape(path: &str) -> String {
+    path.split('/')
+        .map(|segment| {
+            if Uuid::parse_str(segment).is_ok() {
+                "{id}"
+            } else if segment == GUEST_ROOM || segment == "contract-room" {
+                "{room}"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[tokio::test]
+async fn a_guest_pass_opens_no_signed_in_or_admin_route_outside_the_meeting_chat() {
+    let (router, _, _, _, token) = router_with_connected_guest().await;
+    let routes = signed_in_routes()
+        .into_iter()
+        .filter(|route| !is_meeting_chat_route(route))
+        .chain(admin_routes());
+    for route in routes {
+        let response = send(&router, guest_request(&route, &token)).await;
+        let what = describe(&route);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(
+            body_text(response).await,
+            "Invalid authorization format",
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_connected_guest_reaches_the_meeting_chat_routes() {
+    let (router, _, _, _, token) = router_with_connected_guest().await;
+    for route in meeting_chat_routes(Uuid::new_v4()) {
+        let response = send(&router, guest_request(&route, &token)).await;
+        let what = describe(&route);
+        // The pass was accepted, so the request went on to the database, which this test does not have.
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_guest_pass_opens_only_its_own_rooms_meeting_chat() {
+    let (router, _, _, _, token) = router_with_connected_guest().await;
+    let route = post("/social/meeting-rooms/another-room/chat", "{}");
+
+    let response = send(&router, guest_request(&route, &token)).await;
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_text(response).await,
+        "Join the meeting to use its chat"
+    );
+}
+
+#[tokio::test]
+async fn a_guest_pass_ends_when_the_guest_leaves() {
+    let (router, guest_passes, _, participant_id, token) = router_with_connected_guest().await;
+    guest_passes.revoke(&participant_id);
+
+    for route in meeting_chat_routes(Uuid::new_v4()) {
+        let response = send(&router, guest_request(&route, &token)).await;
+        let what = describe(&route);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+        assert_eq!(
+            body_text(response).await,
+            "Invalid or expired guest pass",
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_guest_pass_ends_when_its_connection_is_no_longer_in_the_room() {
+    let (router, _, room_repo, participant_id, token) = router_with_connected_guest().await;
+    let room = room_repo.get_room(GUEST_ROOM).await.unwrap();
+    let connection = room
+        .write()
+        .await
+        .participants
+        .remove(&participant_id)
+        .unwrap();
+    let route = get(format!("/social/conversations/{}", Uuid::new_v4()));
+
+    let response = send(&router, guest_request(&route, &token)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // The rejected pass is gone for good, even if the same connection turned up in the room again.
+    room.write().await.add_participant(connection);
+    let response = send(&router, guest_request(&route, &token)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn unknown_guest_passes_and_access_tokens_as_guest_passes_are_rejected() {
+    let (router, _, _, _, _) = router_with_connected_guest().await;
+    let route = get(format!("/social/conversations/{}", Uuid::new_v4()));
+    for token in ["not-a-pass".to_string(), access_token()] {
+        let response = send(&router, guest_request(&route, &token)).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(body_text(response).await, "Invalid or expired guest pass");
+    }
 }

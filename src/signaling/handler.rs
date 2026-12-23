@@ -10,13 +10,14 @@ use metrics::{counter, gauge};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex as StdMutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::GuestPasses;
 use crate::auth::services::{TokenRejection, authenticate};
 use crate::rooms::MeetingRecorder;
 use crate::rooms::calls::services::{SfuRoomAuthorization, authorize_sfu_room};
@@ -27,14 +28,21 @@ use crate::sfu::{
     repository::RoomRepository,
     room::Room,
 };
-use crate::signaling::message::{ChatMessagePayload, SignalingMessage};
+use crate::signaling::message::SignalingMessage;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_remote::TrackRemote;
 
-const CHAT_RATE_LIMIT: usize = 10;
-const CHAT_RATE_WINDOW: Duration = Duration::from_secs(5);
-const SIGNALING_PROTOCOL_VERSION: u16 = 2;
+const MUTE_RATE_LIMIT: usize = 10;
+const MUTE_RATE_WINDOW: Duration = Duration::from_secs(5);
+/// Receive layer choices a connection may send at once (a large grid re-choosing every tile), and how many
+/// a second come back after that. Each choice can make the SFU ask a sender for a keyframe.
+const RECEIVE_LAYER_BURST: f64 = 30.0;
+const RECEIVE_LAYER_PER_SECOND: f64 = 10.0;
+/// Bump with every change to the signaling messages, on both sides (`openmeet-client/src/services/signaling.ts`),
+/// so an old client is refused instead of misreading messages. 3: room chat moved to meeting chats
+/// (`meetingChatChanged`, `joined.guestChatToken`), and `setReceiveLayer`.
+const SIGNALING_PROTOCOL_VERSION: u16 = 3;
 const MAX_SIGNALING_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
@@ -113,6 +121,7 @@ pub async fn websocket_handler(ws: WebSocketUpgrade, State(state): State<AppStat
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let room_repo = Arc::clone(&state.room_repo);
     let meeting_recorder = state.meeting_recorder.clone();
+    let guest_passes = state.guest_passes.clone();
     let (mut sender, mut receiver) = socket.split();
 
     // Channel for sending messages to this client
@@ -162,7 +171,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     let mut current_room_id: Option<String> = None;
     let mut participant_name: Option<String> = None;
     let mut identity = SessionIdentity::default();
-    let mut recent_chat_messages = VecDeque::with_capacity(CHAT_RATE_LIMIT);
+    let mut budgets = ConnectionBudgets::new();
 
     // Clone for use in recv_task (Arc clone is cheap, String clone is needed)
     let room_repo_clone = Arc::clone(&room_repo);
@@ -227,9 +236,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 &mut participant_name,
                                 &tx,
                                 &room_repo_clone,
-                                &mut recent_chat_messages,
+                                &mut budgets,
                                 &state.pool,
                                 &state.meeting_recorder,
+                                &state.guest_passes,
                                 identity.user_id,
                                 identity.display_name.as_deref(),
                             )
@@ -261,6 +271,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     tokio::select! {
         _ = &mut send_task => {
             recv_task.abort();
+            // Wait until the receiver has stopped, so a join it was finishing (and the guest pass it issues)
+            // cannot land after the cleanup and revocation below.
+            let _ = (&mut recv_task).await;
             cleanup_participant_connection(&room_repo, None, &participant_id).await;
         }
         result = &mut recv_task => {
@@ -281,6 +294,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     // Every exit path ends here, including removals that did not go through this socket's cleanup.
     meeting_recorder.participant_left(&participant_id);
+    // A guest's meeting chat pass ends with their connection.
+    guest_passes.revoke(&participant_id);
 
     info!("WebSocket connection closed: {}", participant_id);
 
@@ -289,14 +304,20 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     gauge!("sfu_active_connections").decrement(1.0);
 }
 
+fn check_protocol_version(protocol_version: u16) -> Result<(), String> {
+    if protocol_version == SIGNALING_PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err("Unsupported signaling protocol".to_string())
+    }
+}
+
 async fn authenticate_session(
     state: &AppState,
     protocol_version: u16,
     access_token: Option<&str>,
 ) -> Result<SessionIdentity, String> {
-    if protocol_version != SIGNALING_PROTOCOL_VERSION {
-        return Err("Unsupported signaling protocol".to_string());
-    }
+    check_protocol_version(protocol_version)?;
 
     let Some(access_token) = access_token else {
         return Ok(SessionIdentity {
@@ -370,20 +391,65 @@ async fn cleanup_participant_from_room(
     true
 }
 
-/// Per-connection limit on chat messages and reactions within a sliding window.
-fn allow_sender_chat_action(recent: &mut VecDeque<Instant>) -> bool {
+/// Per-connection limit on mutes within a sliding window, so nobody can flood another person with them.
+fn allow_sender_mute(recent: &mut VecDeque<Instant>) -> bool {
     let now = Instant::now();
     while recent
         .front()
-        .is_some_and(|sent_at| now.duration_since(*sent_at) >= CHAT_RATE_WINDOW)
+        .is_some_and(|sent_at| now.duration_since(*sent_at) >= MUTE_RATE_WINDOW)
     {
         recent.pop_front();
     }
-    if recent.len() >= CHAT_RATE_LIMIT {
+    if recent.len() >= MUTE_RATE_LIMIT {
         return false;
     }
     recent.push_back(now);
     true
+}
+
+/// Per-connection token bucket for receive layer choices.
+struct ReceiveLayerBudget {
+    tokens: f64,
+    refilled_at: Instant,
+}
+
+impl ReceiveLayerBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: RECEIVE_LAYER_BURST,
+            refilled_at: now,
+        }
+    }
+
+    /// Whether another choice is allowed now; spends one when it is.
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.refilled_at)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * RECEIVE_LAYER_PER_SECOND).min(RECEIVE_LAYER_BURST);
+        self.refilled_at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The limits on what one connection may send often.
+struct ConnectionBudgets {
+    mutes: VecDeque<Instant>,
+    receive_layers: ReceiveLayerBudget,
+}
+
+impl ConnectionBudgets {
+    fn new() -> Self {
+        Self {
+            mutes: VecDeque::with_capacity(MUTE_RATE_LIMIT),
+            receive_layers: ReceiveLayerBudget::new(Instant::now()),
+        }
+    }
 }
 
 /// Handle individual signaling messages
@@ -394,9 +460,10 @@ async fn handle_message(
     participant_name: &mut Option<String>,
     tx: &mpsc::UnboundedSender<SignalingMessage>,
     room_repo: &Arc<dyn RoomRepository>,
-    recent_chat_messages: &mut VecDeque<Instant>,
+    budgets: &mut ConnectionBudgets,
     pool: &crate::db::DbPool,
     meeting_recorder: &MeetingRecorder,
+    guest_passes: &GuestPasses,
     session_user_id: Option<Uuid>,
     session_display_name: Option<&str>,
 ) {
@@ -545,7 +612,6 @@ async fn handle_message(
 
                 // Get list of existing participants before adding new one (including media states)
                 let existing_participants = room.get_participants_with_media_state();
-                let chat_history = room.chat_history();
 
                 // Create participant and add to room
                 let mut participant = Participant::new(participant_id.to_string(), name.clone());
@@ -699,10 +765,15 @@ async fn handle_message(
                                 })
                             }));
 
-                            let raw_pc_for_check = Arc::clone(&raw_pc);
+                            // Weak, so a participant who leaves within 8 s does not keep the closed
+                            // connection and its UDP sockets until this check runs.
+                            let raw_pc_for_check = Arc::downgrade(&raw_pc);
                             let participant_id_for_check = participant_id.to_string();
                             tokio::spawn(async move {
                                 tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                                let Some(raw_pc_for_check) = raw_pc_for_check.upgrade() else {
+                                    return;
+                                };
                                 let ice_state = raw_pc_for_check.ice_connection_state();
                                 let peer_state = raw_pc_for_check.connection_state();
 
@@ -723,23 +794,25 @@ async fn handle_message(
                             });
                         }
 
-                        // Set up track handler to forward media to other participants
-                        let room_lock_clone = Arc::clone(&room_lock);
+                        // Set up track handler to forward media to other participants. The peer
+                        // connection stores this handler, so it holds the room only weakly.
+                        let room_weak = Arc::downgrade(&room_lock);
                         let participant_id_clone = participant_id.to_string();
                         let session_user_id_for_track = session_user_id;
 
                         {
                             let pc = peer_conn.lock().await;
-                            // Get the raw peer connection for PLI forwarding
-                            let sender_peer_connection = pc.get_peer_connection();
 
-                            pc.on_track(move |track, receiver| {
-                                let room_lock = Arc::clone(&room_lock_clone);
+                            pc.on_track(move |track, receiver, sender_pc| {
+                                let Some(room_lock) = room_weak.upgrade() else {
+                                    return;
+                                };
                                 let participant_id = participant_id_clone.clone();
-                                let sender_pc = Arc::clone(&sender_peer_connection);
 
                                 tokio::spawn(async move {
-                                    if let Some(room_lock) = Some(room_lock) {
+                                    // Registering takes the room lock only briefly; adding the track to
+                                    // every receiver's peer connection runs after it is released.
+                                    let forwarding = {
                                         let mut room = room_lock.write().await;
                                         if !room.has_active_participant(
                                             &participant_id,
@@ -753,7 +826,9 @@ async fn handle_message(
                                             receiver,
                                             sender_pc,
                                         )
-                                        .await;
+                                    };
+                                    if let Some(forwarding) = forwarding {
+                                        forwarding.run().await;
                                     }
                                 });
                             });
@@ -813,14 +888,20 @@ async fn handle_message(
                 *current_room_id = Some(room_id.clone());
                 *participant_name = Some(name.clone());
 
+                // A guest in a meeting room gets the pass of its meeting chat, which ends when this
+                // connection does. Signed-in people use their own token, a call uses its conversation's chat,
+                // and a screen share does not chat.
+                let guest_chat_token = (session_user_id.is_none()
+                    && screen_share_of.is_none()
+                    && room_authorization == SfuRoomAuthorization::Legacy)
+                    .then(|| guest_passes.issue(&room_id, participant_id, &name))
+                    .flatten();
+
                 // Send confirmation to the joining participant
                 let _ = tx.send(SignalingMessage::Joined {
                     participant_id: participant_id.to_string(),
                     participant_name: name,
-                });
-
-                let _ = tx.send(SignalingMessage::ChatHistory {
-                    messages: chat_history,
+                    guest_chat_token,
                 });
 
                 // Send list of existing participants to the new joiner (with media states)
@@ -903,7 +984,7 @@ async fn handle_message(
                                                     Arc<webrtc::peer_connection::RTCPeerConnection>,
                                                     u32,
                                                     tokio::sync::broadcast::Sender<
-                                                        webrtc::rtp::packet::Packet,
+                                                        crate::sfu::simulcast::LayerPacket,
                                                     >,
                                                 )>,
                                             )> =
@@ -941,6 +1022,8 @@ async fn handle_message(
                                                     Arc::clone(&room.forwarded_tracks);
                                                 let forwarded_senders_ref =
                                                     Arc::clone(&room.forwarded_senders);
+                                                let receive_layers_ref =
+                                                    room.receive_layers.clone();
                                                 let room_lock_for_renego = Arc::clone(&room_lock);
                                                 let session_user_id_for_renego = session_user_id;
 
@@ -999,7 +1082,7 @@ async fn handle_message(
                                                         Arc<RTCPeerConnection>,
                                                         u32,
                                                         tokio::sync::broadcast::Sender<
-                                                            webrtc::rtp::packet::Packet,
+                                                            crate::sfu::simulcast::LayerPacket,
                                                         >,
                                                     )> = Vec::new();
 
@@ -1265,10 +1348,15 @@ async fn handle_message(
                                                                     Arc::clone(&sender_pc),
                                                                     sender_ssrc,
                                                                     local_ssrc,
+                                                                    track_remote
+                                                                        .codec()
+                                                                        .capability
+                                                                        .clock_rate,
                                                                     from_id.clone(),
                                                                     to_id.clone(),
                                                                     track_kind,
                                                                     shutdown_rx_for_late_joiner.clone(),
+                                                                    &receive_layers_ref,
                                                                 );
 
                                                                 // CRITICAL: Send PLI to original sender to request immediate keyframe
@@ -1628,8 +1716,7 @@ async fn handle_message(
             {
                 return;
             }
-            // Mutes share the sender's chat budget, so nobody can flood another person with them.
-            if !allow_sender_chat_action(recent_chat_messages) {
+            if !allow_sender_mute(&mut budgets.mutes) {
                 warn!("Rate-limited mute from {}", participant_id);
                 return;
             }
@@ -1650,87 +1737,70 @@ async fn handle_message(
             }
         }
 
-        SignalingMessage::ChatMessage {
-            message,
-            reply_to_id,
-            ..
-        } => {
-            if let Some(room_id) = current_room_id {
-                if let Some(room_lock) = room_repo.get_room(room_id).await {
-                    let mut room = room_lock.write().await;
-                    if !room.has_active_participant(participant_id, session_user_id) {
-                        return;
-                    }
-
-                    let message = message.trim();
-                    if message.is_empty() || message.chars().count() > 2_000 {
-                        warn!("Rejected invalid chat message from {}", participant_id);
-                        return;
-                    }
-                    if !allow_sender_chat_action(recent_chat_messages) {
-                        warn!("Rate-limited chat message from {}", participant_id);
-                        return;
-                    }
-
-                    if !room.allow_chat_message() {
-                        warn!("Rate-limited chat messages in room {}", room_id);
-                        return;
-                    }
-                    let sender_name = participant_name
-                        .clone()
-                        .unwrap_or_else(|| "Unknown".to_string());
-                    let timestamp = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let chat_message = ChatMessagePayload {
-                        participant_id: participant_id.to_string(),
-                        participant_name: sender_name.clone(),
-                        message: message.to_string(),
-                        timestamp,
-                        // A quote of a message that has left the history is dropped, not rejected.
-                        reply_to: reply_to_id.and_then(|id| room.chat_reply_preview(id)),
-                        ..ChatMessagePayload::default()
-                    };
-
-                    info!("💬 {} sent message in room {}", sender_name, room_id);
-                    let chat_message = room.record_chat_message(chat_message);
-                    room.broadcast(chat_message.into_signaling_message());
-                }
-            }
-        }
-
-        SignalingMessage::ChatReaction { message_id, emoji } => {
-            let Ok(emoji) = crate::social::messages::services::validate_reaction(&emoji) else {
-                warn!("Rejected invalid chat reaction from {}", participant_id);
+        SignalingMessage::SetReceiveLayer { target_id, layer } => {
+            let Some(room_id) = current_room_id else {
                 return;
             };
-            if let Some(room_id) = current_room_id {
-                if let Some(room_lock) = room_repo.get_room(room_id).await {
-                    let mut room = room_lock.write().await;
-                    if !room.has_active_participant(participant_id, session_user_id) {
-                        return;
-                    }
-                    // Reactions share the sender's chat budget, so toggling cannot flood the room.
-                    if !allow_sender_chat_action(recent_chat_messages) {
-                        warn!("Rate-limited chat reaction from {}", participant_id);
-                        return;
-                    }
-
-                    if let Some(reactions) =
-                        room.toggle_chat_reaction(message_id, participant_id, &emoji)
-                    {
-                        room.broadcast(SignalingMessage::ChatReactionsChanged {
-                            message_id,
-                            reactions,
-                        });
-                    }
-                }
+            if !budgets.receive_layers.allow(Instant::now()) {
+                debug!(
+                    "Dropped receive layer from {} for {}: too many choices",
+                    participant_id, target_id
+                );
+                return;
+            }
+            let Some(room_lock) = room_repo.get_room(room_id).await else {
+                return;
+            };
+            let room = room_lock.read().await;
+            if !room.has_active_participant(participant_id, session_user_id) {
+                return;
+            }
+            if room.choose_receive_layer(participant_id, &target_id, layer.target()) {
+                debug!(
+                    "{} receives {:?} of {} in room {}",
+                    participant_id, layer, target_id, room_id
+                );
+            } else {
+                debug!(
+                    "Ignored receive layer from {} for {} in room {}",
+                    participant_id, target_id, room_id
+                );
             }
         }
 
         _ => {
             warn!("Unhandled message type from {}", participant_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{ReceiveLayerBudget, check_protocol_version};
+
+    #[test]
+    fn clients_from_before_meeting_chats_and_receive_layers_are_refused() {
+        assert!(check_protocol_version(2).is_err());
+        assert!(check_protocol_version(3).is_ok());
+    }
+
+    #[test]
+    fn receive_layer_choices_allow_a_burst_then_a_steady_rate() {
+        let start = Instant::now();
+        let mut budget = ReceiveLayerBudget::new(start);
+
+        let burst = (0..100).filter(|_| budget.allow(start)).count();
+        assert_eq!(burst, 30);
+        assert!(!budget.allow(start + Duration::from_millis(50)));
+
+        // Ten more choices a second come back, up to the burst.
+        let second = start + Duration::from_secs(1);
+        let refilled = (0..100).filter(|_| budget.allow(second)).count();
+        assert_eq!(refilled, 10);
+        let much_later = start + Duration::from_secs(60);
+        let full = (0..100).filter(|_| budget.allow(much_later)).count();
+        assert_eq!(full, 30);
     }
 }

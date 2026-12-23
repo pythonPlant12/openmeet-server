@@ -96,6 +96,14 @@ mod tests {
 
     const UNREACHABLE_DATABASE_URL: &str = "postgres://openmeet:openmeet@127.0.0.1:1/openmeet";
 
+    #[test]
+    fn me_is_never_a_nickname() {
+        // The client routes `/account/me` to the user's own account and `/account/{nickname}` to profiles.
+        // Nicknames have at least 3 characters (also a database CHECK), so `me` can never be one.
+        assert_eq!(normalize_nickname("me"), None);
+        assert_eq!(normalize_nickname(" ME "), None);
+    }
+
     #[tokio::test]
     async fn an_invalid_token_is_refused_before_the_database() {
         let jwt = JwtConfig::new("authenticate-test-secret", 15, 7);

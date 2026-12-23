@@ -1,6 +1,7 @@
 //! Conversations: the conversation list, direct conversations and direct-message requests, read, unread,
-//! and hidden states, and shared media. Owns the `conversations`, `conversation_members`,
-//! `conversation_read_states`, `conversation_hidden_states`, and `direct_message_requests` tables. Groups,
+//! hidden, and pinned states, and shared media. Owns the `conversations`, `conversation_members`,
+//! `conversation_read_states`, `conversation_guest_read_states`, `conversation_hidden_states`,
+//! `conversation_pins`, and `direct_message_requests` tables. Groups,
 //! messages, and account deletion write them through `services`.
 
 mod handlers;
