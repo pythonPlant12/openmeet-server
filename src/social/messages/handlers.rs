@@ -34,7 +34,7 @@ use crate::{
         permissions::services::{Permission, require_permission},
     },
     common::{ApiError, ApiResult},
-    rooms::meetings::services::{meeting_chat_recipients, notify_meeting_chat_guests},
+    rooms::meetings::services::{LiveRoom, notify_meeting_chat_guests},
     schema::{
         conversation_members, conversation_message_attachments, conversation_messages,
         conversation_read_states, conversations, message_reactions, users,
@@ -44,9 +44,9 @@ use crate::{
             models::Conversation,
             services::{
                 ConversationAccess, ConversationKind, authorize_chat_actor,
-                authorize_conversation_access, bump_for_new_message, conversation_receipts,
-                group_avatar_url, guest_last_read_sequence, mark_delivered, mark_guest_read,
-                mark_read, message_receipts, publish_progress_change,
+                authorize_conversation_access, bump_for_new_message, conversation_live_room,
+                conversation_receipts, group_avatar_url, guest_last_read_sequence, mark_delivered,
+                mark_guest_read, mark_read, message_receipts, publish_progress_change,
             },
         },
         events::services::{SocialAlert, SocialResource},
@@ -66,20 +66,29 @@ pub(super) async fn create_message(
     let reply_to_sequence = request.reply_to_sequence;
     let mut conn = state.pool.get().await?;
     authorize_sender(&state, &mut conn, &actor).await?;
+    let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
 
     let sender = &actor;
     let app = &state;
+    let live = &live;
     let (message, sender_nickname, recipients) = conn
         .transaction(async move |conn| {
-            authorize_chat_actor(conn, conversation_id, sender, ConversationAccess::Write).await?;
-            sender.ensure_still_connected(app).await?;
+            authorize_chat_actor(
+                conn,
+                live,
+                conversation_id,
+                sender,
+                ConversationAccess::Write,
+            )
+            .await?;
+            sender.ensure_still_connected(app, live)?;
             if let Some(sequence) = reply_to_sequence {
                 ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             }
-            let recipients = conversation_participants(conn, conversation_id).await?;
+            let recipients = conversation_participants(conn, live, conversation_id).await?;
             let (message, sender_nickname) = insert_message(
                 conn,
-                app,
+                live,
                 conversation_id,
                 sender,
                 &recipients,
@@ -119,9 +128,11 @@ pub(super) async fn toggle_message_reaction(
     let user_id = user.id();
     let emoji = validate_reaction(&request.emoji)?;
     let mut conn = state.pool.get().await?;
+    let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
+    let live = &live;
     let recipients = conn
         .transaction(async move |conn| -> ApiResult<Recipients> {
-            authorize_conversation_access(conn, conversation_id, user_id).await?;
+            authorize_conversation_access(conn, live, conversation_id, user_id).await?;
             ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             let inserted = diesel::insert_into(message_reactions::table)
                 .values((
@@ -142,7 +153,7 @@ pub(super) async fn toggle_message_reaction(
                 .execute(conn)
                 .await?;
             }
-            Ok(conversation_participants(conn, conversation_id).await?)
+            Ok(conversation_participants(conn, live, conversation_id).await?)
         })
         .await?;
 
@@ -169,8 +180,15 @@ pub(super) async fn list_messages(
     let is_latest_page = query.before.is_none();
     let (before, limit) = validate_message_page(query)?;
     let mut conn = state.pool.get().await?;
-    let kind =
-        authorize_chat_actor(&mut conn, conversation_id, &actor, ConversationAccess::Read).await?;
+    let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
+    let kind = authorize_chat_actor(
+        &mut conn,
+        &live,
+        conversation_id,
+        &actor,
+        ConversationAccess::Read,
+    )
+    .await?;
 
     // Capture this before reading the latest page advances the read state. The client needs the
     // exact boundary even when the unread range spans more than one history page.
@@ -315,10 +333,10 @@ pub(super) async fn list_messages(
 /// their in-room ID and no account. Returns it with the sender's nickname, empty for a guest. The caller has
 /// authorized the sender and checked the reply target. A signed-in sender's own device has the message, so
 /// their delivery progress rises to it without a report. A meeting chat message also keeps its recipients,
-/// everyone else in the room now, for its message status.
+/// everyone else in its room (`live`, read before the transaction), for its message status.
 pub(super) async fn insert_message(
     conn: &mut AsyncPgConnection,
-    state: &AppState,
+    live: &LiveRoom,
     conversation_id: Uuid,
     sender: &ChatActor,
     recipients: &Recipients,
@@ -356,15 +374,8 @@ pub(super) async fn insert_message(
     if let Some(sender_id) = sender_id {
         mark_delivered(conn, conversation_id, sender_id, message.sequence).await?;
     }
-    if let Some(room_id) = recipients.meeting_room_id.as_deref() {
-        record_meeting_message_recipients(
-            conn,
-            &state.room_repo,
-            room_id,
-            message.sequence,
-            sender,
-        )
-        .await?;
+    if recipients.meeting_room_id.is_some() {
+        record_meeting_message_recipients(conn, live, message.sequence, sender).await?;
     }
     Ok((message, sender_nickname))
 }
@@ -627,9 +638,10 @@ pub(super) struct Recipients {
 }
 
 /// Everyone in the conversation: the two users of a direct conversation, a group's members, or the people
-/// in a meeting chat's room.
+/// in a meeting chat's room (`live`).
 pub(super) async fn conversation_participants(
     conn: &mut AsyncPgConnection,
+    live: &LiveRoom,
     conversation_id: Uuid,
 ) -> QueryResult<Recipients> {
     let conversation: Conversation = conversations::table
@@ -638,8 +650,8 @@ pub(super) async fn conversation_participants(
         .first(conn)
         .await?;
 
-    let users = if let Some(room_id) = conversation.meeting_room_id.as_deref() {
-        meeting_chat_recipients(conn, room_id).await?
+    let users = if conversation.meeting_room_id.is_some() {
+        live.users()
     } else if ConversationKind::of(&conversation) == Some(ConversationKind::Direct) {
         [
             conversation.direct_user_low_id,

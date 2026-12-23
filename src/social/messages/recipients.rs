@@ -2,7 +2,7 @@
 //! to: everyone else in the room when it was sent, a guest by their in-room identity. Its message status
 //! counts only those recipients, so people who join later never change it.
 
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use diesel::{
     QueryResult, QueryableByName, sql_query,
@@ -14,17 +14,15 @@ use uuid::Uuid;
 use super::models::ConversationMessage;
 use crate::{
     auth::ChatActor,
-    rooms::meetings::services::{MeetingChatPerson, meeting_message_recipients},
-    sfu::repository::RoomRepository,
+    rooms::meetings::services::{LiveRoom, MeetingChatPerson},
     social::conversations::services::{MessageReceipts, ParticipantProgress, message_receipts},
 };
 
-/// Stores who the new meeting chat message went to: everyone else in the room now. The caller inserts the
-/// message in the same transaction.
+/// Stores who the new meeting chat message went to: everyone else in the room (`live`, read before the
+/// transaction). The caller inserts the message in the same transaction.
 pub(super) async fn record_meeting_message_recipients(
     conn: &mut AsyncPgConnection,
-    room_repo: &Arc<dyn RoomRepository>,
-    room_id: &str,
+    live: &LiveRoom,
     message_sequence: i64,
     sender: &ChatActor,
 ) -> QueryResult<()> {
@@ -34,7 +32,7 @@ pub(super) async fn record_meeting_message_recipients(
     };
     let mut users = Vec::new();
     let mut guests = Vec::new();
-    for recipient in meeting_message_recipients(room_repo, room_id, sender).await {
+    for recipient in live.recipients(sender) {
         match recipient {
             MeetingChatPerson::User(user_id) => users.push(user_id),
             MeetingChatPerson::Guest(guest_id) => guests.push(guest_id),

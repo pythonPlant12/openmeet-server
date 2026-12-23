@@ -27,7 +27,7 @@ use crate::{
     common::{ApiError, ApiResult},
     schema::{conversation_message_attachments, conversation_messages},
     social::conversations::services::{
-        ConversationAccess, authorize_chat_actor, bump_for_new_message,
+        ConversationAccess, authorize_chat_actor, bump_for_new_message, conversation_live_room,
     },
     storage::ObjectStorage,
 };
@@ -79,8 +79,10 @@ pub(super) async fn create_message_with_attachments(
     {
         let mut conn = state.pool.get().await?;
         authorize_sender(&state, &mut conn, &actor).await?;
+        let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
         authorize_chat_actor(
             &mut conn,
+            &live,
             conversation_id,
             &actor,
             ConversationAccess::Write,
@@ -119,23 +121,39 @@ pub(super) async fn create_message_with_attachments(
             return Err(error.into());
         }
     };
+    // Who is in the room now, after the upload: the transaction re-checks access against it.
+    let live = match conversation_live_room(&mut conn, &state.room_repo, conversation_id).await {
+        Ok(live) => live,
+        Err(error) => {
+            delete_uploaded_attachments(storage.as_ref(), &uploaded_keys).await;
+            return Err(error.into());
+        }
+    };
 
     let attachments = &uploaded_attachments;
     let sender = &actor;
     let app = &state;
+    let live = &live;
     let result: ApiResult<(ConversationMessage, String, Recipients)> = conn
         .transaction(async move |conn| {
             // Membership and reply target can change while multipart data is being received, and a guest
             // may have left the room.
-            authorize_chat_actor(conn, conversation_id, sender, ConversationAccess::Write).await?;
-            sender.ensure_still_connected(app).await?;
+            authorize_chat_actor(
+                conn,
+                live,
+                conversation_id,
+                sender,
+                ConversationAccess::Write,
+            )
+            .await?;
+            sender.ensure_still_connected(app, live)?;
             if let Some(sequence) = reply_to_sequence {
                 ensure_message_in_conversation(conn, conversation_id, sequence).await?;
             }
-            let recipients = conversation_participants(conn, conversation_id).await?;
+            let recipients = conversation_participants(conn, live, conversation_id).await?;
             let (message, sender_nickname) = insert_message(
                 conn,
-                app,
+                live,
                 conversation_id,
                 sender,
                 &recipients,
@@ -208,7 +226,15 @@ pub(super) async fn get_message_attachment(
     Path((conversation_id, attachment_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Response> {
     let mut conn = state.pool.get().await?;
-    authorize_chat_actor(&mut conn, conversation_id, &actor, ConversationAccess::Read).await?;
+    let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
+    authorize_chat_actor(
+        &mut conn,
+        &live,
+        conversation_id,
+        &actor,
+        ConversationAccess::Read,
+    )
+    .await?;
 
     let attachment = conversation_message_attachments::table
         .inner_join(conversation_messages::table.on(
