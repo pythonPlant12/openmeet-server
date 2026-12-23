@@ -774,27 +774,32 @@ pub(crate) async fn conversation_receipts(
     conversation_id: Uuid,
     viewer_id: Uuid,
 ) -> QueryResult<MessageReceipts> {
-    let others: Vec<ParticipantProgress> = sql_query(
-        "WITH participants AS (
-             SELECT user_id FROM conversation_members WHERE conversation_id = $1
-             UNION
-             SELECT direct_user_low_id FROM conversations WHERE id = $1 AND kind = 'direct'
-             UNION
-             SELECT direct_user_high_id FROM conversations WHERE id = $1 AND kind = 'direct'
-         )
+    let others: Vec<ParticipantProgress> = sql_query(format!(
+        "WITH participants AS ({CONVERSATION_PARTICIPANTS})
          SELECT COALESCE(reads.last_delivered_sequence, 0) AS delivered,
                 COALESCE(reads.last_read_sequence, 0) AS read
          FROM participants
          LEFT JOIN conversation_read_states AS reads
-           ON reads.conversation_id = $1 AND reads.user_id = participants.user_id
-         WHERE participants.user_id IS NOT NULL AND participants.user_id <> $2",
-    )
-    .bind::<SqlUuid, _>(conversation_id)
+           ON reads.conversation_id = participants.conversation_id
+          AND reads.user_id = participants.user_id
+         WHERE participants.user_id IS NOT NULL AND participants.user_id <> $2"
+    ))
+    .bind::<Array<SqlUuid>, _>(vec![conversation_id])
     .bind::<SqlUuid, _>(viewer_id)
     .load(conn)
     .await?;
     Ok(message_receipts(&others))
 }
+
+/// The participants of the conversations in `$1` (a UUID array), as `(conversation_id, user_id)` rows: a group's
+/// members and the two users of a direct conversation. A direct conversation's user is NULL once their account
+/// is deleted, so callers filter NULLs.
+const CONVERSATION_PARTICIPANTS: &str =
+    "SELECT conversation_id, user_id FROM conversation_members WHERE conversation_id = ANY($1)
+     UNION
+     SELECT id, direct_user_low_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
+     UNION
+     SELECT id, direct_user_high_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'";
 
 #[derive(QueryableByName)]
 struct Participant {
@@ -812,16 +817,10 @@ pub(crate) async fn other_participants(
     if conversation_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let participants: Vec<Participant> = sql_query(
-        "SELECT user_id FROM (
-             SELECT user_id FROM conversation_members WHERE conversation_id = ANY($1)
-             UNION
-             SELECT direct_user_low_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
-             UNION
-             SELECT direct_user_high_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
-         ) AS participants
-         WHERE user_id IS NOT NULL AND user_id <> $2",
-    )
+    let participants: Vec<Participant> = sql_query(format!(
+        "SELECT DISTINCT user_id FROM ({CONVERSATION_PARTICIPANTS}) AS participants
+         WHERE user_id IS NOT NULL AND user_id <> $2"
+    ))
     .bind::<Array<SqlUuid>, _>(conversation_ids.to_vec())
     .bind::<SqlUuid, _>(excluded_user_id)
     .load(conn)
