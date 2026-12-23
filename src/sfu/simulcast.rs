@@ -60,6 +60,11 @@ const STALL_FRAMES: u32 = 10;
 const RECOVER_FRAMES: u32 = 30;
 /// While the forwarder waits for a keyframe of one layer, it asks the sender again at most this often.
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+/// A keyframe request for a newly wanted layer goes out at once, up to this many within
+/// [`KEYFRAME_SWITCH_WINDOW`]: enough for the layers of a new stream arriving one after another, while a receiver
+/// switching layers quickly cannot flood the sender with keyframe requests.
+const KEYFRAME_SWITCH_BURST: usize = 3;
+const KEYFRAME_SWITCH_WINDOW: Duration = Duration::from_secs(1);
 /// Packets of the current layer this far before the switch keyframe are late duplicates and are dropped; past
 /// this window the check stops, so sequence numbers can wrap.
 const REORDER_WINDOW: i16 = 512;
@@ -101,6 +106,8 @@ pub struct LayerForwarder {
     activity: [LayerActivity; 3],
     /// The layer whose keyframe was last requested, and when.
     keyframe_requested: Option<(Layer, Instant)>,
+    /// When the last keyframe requests went out, oldest first.
+    recent_requests: [Option<Instant>; KEYFRAME_SWITCH_BURST],
 }
 
 impl LayerForwarder {
@@ -116,6 +123,7 @@ impl LayerForwarder {
             last_sent: None,
             activity: [LayerActivity::default(); 3],
             keyframe_requested: None,
+            recent_requests: [None; KEYFRAME_SWITCH_BURST],
         }
     }
 
@@ -158,11 +166,17 @@ impl LayerForwarder {
                 keyframe_request: None,
             };
         }
-        let due = self.keyframe_requested.is_none_or(|(layer, sent)| {
-            layer != packet.layer || now.duration_since(sent) >= KEYFRAME_REQUEST_INTERVAL
-        });
+        let due = match self.keyframe_requested {
+            Some((layer, sent)) if layer == packet.layer => {
+                now.duration_since(sent) >= KEYFRAME_REQUEST_INTERVAL
+            }
+            _ => self.recent_requests[0]
+                .is_none_or(|oldest| now.duration_since(oldest) >= KEYFRAME_SWITCH_WINDOW),
+        };
         if due {
             self.keyframe_requested = Some((packet.layer, now));
+            self.recent_requests.rotate_left(1);
+            self.recent_requests[KEYFRAME_SWITCH_BURST - 1] = Some(now);
         }
         Forwarding {
             packet: None,
@@ -525,6 +539,39 @@ mod tests {
                 .forward(&packet(Layer::High, 3, 0, false), later)
                 .keyframe_request,
             Some(HIGH)
+        );
+    }
+
+    #[test]
+    fn switching_layers_back_and_forth_does_not_flood_the_sender_with_keyframe_requests() {
+        let start = Instant::now();
+        let mut forwarder = LayerForwarder::new(90_000);
+        forwarder.set_target(Some(Layer::Low));
+        forwarder.forward(&packet(Layer::Low, 1, 0, true), start);
+
+        // The receiver flips between two layers every 50 ms for a second.
+        let mut requests = Vec::new();
+        for step in 0..20u16 {
+            let (layer, ssrc) = if step % 2 == 0 {
+                (Layer::High, HIGH)
+            } else {
+                (Layer::Medium, MEDIUM)
+            };
+            forwarder.set_target(Some(layer));
+            let at = start + Duration::from_millis(50 * u64::from(step));
+            let forwarding = forwarder.forward(&packet(layer, 100 + step, 0, false), at);
+            if forwarding.keyframe_request == Some(ssrc) {
+                requests.push(step);
+            }
+        }
+
+        assert_eq!(requests, vec![0, 1, 2]);
+        let later = start + Duration::from_millis(1_100);
+        assert_eq!(
+            forwarder
+                .forward(&packet(Layer::Medium, 200, 0, false), later)
+                .keyframe_request,
+            Some(MEDIUM)
         );
     }
 
