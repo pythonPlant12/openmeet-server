@@ -2,6 +2,9 @@
 //! too, message excerpts, reaction validation, the sender ID of a message, and the message writes and reads
 //! that account deletion makes.
 
+// The plain text of a message, as quotes, alerts, and the conversations list show it.
+pub(crate) use super::formatting::plain_text;
+
 use diesel::prelude::*;
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
@@ -10,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     auth::models::DELETED_USER_ID,
     common::{ApiError, ApiResult},
-    schema::{conversation_message_attachments, conversation_messages},
+    schema::{conversation_message_attachments, conversation_messages, message_edit_unreads},
 };
 
 const REPLY_PREVIEW_CHARACTERS: usize = 140;
@@ -73,6 +76,26 @@ pub(crate) fn excerpt(content: &str) -> String {
         preview.push('…');
     }
     preview
+}
+
+/// Marks every edited message of the conversation as seen by the user, as marking the conversation read does.
+/// Returns whether any was unread. The caller has authorized the user.
+pub(crate) async fn mark_all_edits_read(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> QueryResult<bool> {
+    let in_conversation = conversation_messages::table
+        .filter(conversation_messages::conversation_id.eq(conversation_id))
+        .select(conversation_messages::sequence);
+    let deleted = diesel::delete(
+        message_edit_unreads::table
+            .filter(message_edit_unreads::user_id.eq(user_id))
+            .filter(message_edit_unreads::message_sequence.eq_any(in_conversation)),
+    )
+    .execute(conn)
+    .await?;
+    Ok(deleted > 0)
 }
 
 /// Reactions are emoji: short, with no letters, spaces, or control characters. Returns the trimmed emoji.

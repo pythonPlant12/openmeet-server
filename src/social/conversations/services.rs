@@ -31,9 +31,13 @@ use crate::{
     },
     schema::{
         conversation_guest_read_states, conversation_hidden_states, conversation_members,
-        conversation_messages, conversation_pins, conversations,
+        conversation_messages, conversation_pins, conversations, message_edit_unreads,
     },
-    social::{events::services::SocialResource, groups::services::GroupAccessPolicy},
+    social::{
+        events::services::SocialResource,
+        groups::services::GroupAccessPolicy,
+        messages::services::{excerpt, plain_text},
+    },
 };
 
 /// A conversation is a group, a direct conversation, or a meeting chat, stored in `conversations.kind`. A
@@ -79,6 +83,8 @@ pub(crate) struct ConversationResponse {
     pub(crate) message_count: i64,
     pub(crate) unread_count: i64,
     pub(crate) marked_unread: bool,
+    /// The start of the last edited message the user has not seen yet, for the conversations list.
+    pub(crate) unread_edit_preview: Option<String>,
     /// When the signed-in user pinned the conversation, or `None` when they have not. Only they see it.
     pub(crate) pinned_at: Option<DateTime<Utc>>,
     pub(crate) created_at: DateTime<Utc>,
@@ -128,6 +134,7 @@ pub(crate) fn conversation_response(
         message_count: 0,
         unread_count: 0,
         marked_unread: false,
+        unread_edit_preview: None,
         pinned_at: None,
         created_at: conversation.created_at,
         updated_at: conversation.updated_at,
@@ -254,6 +261,7 @@ async fn fill_user_state(
         .map(|conversation| conversation.id)
         .collect::<Vec<_>>();
     let message_counts = message_counts_for_conversations(conn, user_id, &conversation_ids).await?;
+    let mut edit_previews = unread_edit_previews(conn, user_id, &conversation_ids).await?;
     let mut live_calls = live_calls_for_conversations(conn, &conversation_ids, Utc::now()).await?;
     let pins: HashMap<Uuid, DateTime<Utc>> = conversation_pins::table
         .filter(conversation_pins::user_id.eq(user_id))
@@ -270,6 +278,7 @@ async fn fill_user_state(
         conversation.message_count = counts.map(|counts| counts.message_count).unwrap_or(0);
         conversation.unread_count = counts.map(|counts| counts.unread_count).unwrap_or(0);
         conversation.marked_unread = counts.is_some_and(|counts| counts.marked_unread);
+        conversation.unread_edit_preview = edit_previews.remove(&conversation.id);
         conversation.live_call = live_calls.remove(&conversation.id);
         conversation.pinned_at = pins.get(&conversation.id).copied();
     }
@@ -302,12 +311,15 @@ async fn message_counts_for_conversations(
                 COUNT(*)::BIGINT AS message_count,
                 COUNT(*) FILTER (
                     WHERE messages.sender_id IS DISTINCT FROM $1
-                      AND messages.sequence > COALESCE(reads.last_read_sequence, 0)
+                      AND (messages.sequence > COALESCE(reads.last_read_sequence, 0)
+                           OR edits.user_id IS NOT NULL)
                 )::BIGINT AS unread_count,
                 BOOL_OR(COALESCE(reads.marked_unread, FALSE)) AS marked_unread
          FROM conversation_messages AS messages
          LEFT JOIN conversation_read_states AS reads
            ON reads.conversation_id = messages.conversation_id AND reads.user_id = $1
+         LEFT JOIN message_edit_unreads AS edits
+           ON edits.message_sequence = messages.sequence AND edits.user_id = $1
          WHERE messages.conversation_id = ANY($2)
          GROUP BY messages.conversation_id",
     )
@@ -319,6 +331,31 @@ async fn message_counts_for_conversations(
     Ok(counts
         .into_iter()
         .map(|count| (count.conversation_id, count))
+        .collect())
+}
+
+/// The start of each conversation's last edited message that the user has not seen yet.
+async fn unread_edit_previews(
+    conn: &mut AsyncPgConnection,
+    user_id: Uuid,
+    conversation_ids: &[Uuid],
+) -> QueryResult<HashMap<Uuid, String>> {
+    let edits: Vec<(Uuid, String, bool)> = message_edit_unreads::table
+        .inner_join(conversation_messages::table)
+        .filter(message_edit_unreads::user_id.eq(user_id))
+        .filter(conversation_messages::conversation_id.eq_any(conversation_ids))
+        .order(conversation_messages::edited_at.asc())
+        .select((
+            conversation_messages::conversation_id,
+            conversation_messages::content,
+            conversation_messages::formatted,
+        ))
+        .load(conn)
+        .await?;
+    // Collecting keeps the last one of each conversation.
+    Ok(edits
+        .into_iter()
+        .map(|(id, content, formatted)| (id, excerpt(&plain_text(&content, formatted))))
         .collect())
 }
 

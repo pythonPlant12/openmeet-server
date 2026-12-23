@@ -15,16 +15,18 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::{
+    edits::{hold_back_unread_edits, mark_edit_read, mark_edit_unread, unread_edits},
     models::{ConversationMessage, ConversationMessageAttachment, NewConversationMessage},
     recipients::{own_meeting_message_receipts, record_meeting_message_recipients},
     serializers::{
         ConversationMessageResponse, ConversationMessagesResponse,
-        CreateConversationMessageRequest, ListConversationMessagesQuery, MessageReactionSummary,
-        MessageReplyPreview, ToggleMessageReactionRequest,
+        CreateConversationMessageRequest, EditConversationMessageRequest,
+        ListConversationMessagesQuery, MessageReactionSummary, MessageReplyPreview,
+        ToggleMessageReactionRequest,
     },
     services::{
-        MessageAttachmentResponse, VoiceMessageDetails, attachment_url, excerpt, sender_key,
-        validate_reaction,
+        MessageAttachmentResponse, VoiceMessageDetails, attachment_url, excerpt, plain_text,
+        sender_key, validate_reaction,
     },
 };
 use crate::{
@@ -44,9 +46,9 @@ use crate::{
             models::Conversation,
             services::{
                 ConversationAccess, ConversationKind, authorize_chat_actor,
-                authorize_conversation_access, bump_for_new_message, conversation_receipts,
-                group_avatar_url, guest_last_read_sequence, mark_delivered, mark_guest_read,
-                mark_read, message_receipts, publish_progress_change,
+                authorize_conversation_access, authorize_conversation_read, bump_for_new_message,
+                conversation_receipts, group_avatar_url, guest_last_read_sequence, mark_delivered,
+                mark_guest_read, mark_read, message_receipts, publish_progress_change,
             },
         },
         events::services::{SocialAlert, SocialResource},
@@ -63,6 +65,7 @@ pub(super) async fn create_message(
     Json(request): Json<CreateConversationMessageRequest>,
 ) -> ApiResult<(StatusCode, Json<ConversationMessageResponse>)> {
     let content = validate_message_content(&request.content)?;
+    let formatted = request.formatted;
     let reply_to_sequence = request.reply_to_sequence;
     let mut conn = state.pool.get().await?;
     authorize_sender(&state, &mut conn, &actor).await?;
@@ -83,7 +86,7 @@ pub(super) async fn create_message(
                 conversation_id,
                 sender,
                 &recipients,
-                content,
+                MessageText { content, formatted },
                 reply_to_sequence,
             )
             .await?;
@@ -93,7 +96,16 @@ pub(super) async fn create_message(
         .await?;
 
     publish_conversation_change(&state, conversation_id, &recipients);
-    alert_new_message(&state, &mut conn, &message, &recipients.users, false).await;
+    alert_message(
+        &state,
+        &mut conn,
+        &message,
+        &recipients.users,
+        MessageAlertKind::New {
+            has_attachments: false,
+        },
+    )
+    .await;
 
     let reply_to = reply_preview(&mut conn, &message).await?;
     Ok((
@@ -106,6 +118,132 @@ pub(super) async fn create_message(
             Vec::new(),
         )),
     ))
+}
+
+// PATCH /social/conversations/{id}/messages/{sequence}
+/// Replaces the text of the user's own message, at any time. Attachments stay, so a message with them may lose its
+/// text; a voice message has none to edit. The message becomes unread again for the people who had read it, and
+/// only they are alerted. A guest cannot edit: their identity lasts only while they are in the room.
+pub(super) async fn edit_message(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((conversation_id, sequence)): Path<(Uuid, i64)>,
+    Json(request): Json<EditConversationMessageRequest>,
+) -> ApiResult<Json<ConversationMessageResponse>> {
+    let user_id = user.id();
+    let text = MessageText {
+        content: request.content.trim().to_string(),
+        formatted: request.formatted,
+    };
+    let mut conn = state.pool.get().await?;
+    require_permission(&mut conn, user_id, Permission::MessagesSend).await?;
+    let edit = conn
+        .transaction(async move |conn| -> ApiResult<MessageEdit> {
+            authorize_conversation_access(conn, conversation_id, user_id).await?;
+            // Locked, so two edits at once cannot both miss the other's new text.
+            let message: ConversationMessage = conversation_messages::table
+                .filter(conversation_messages::sequence.eq(sequence))
+                .filter(conversation_messages::conversation_id.eq(conversation_id))
+                .select(ConversationMessage::as_select())
+                .for_update()
+                .first(conn)
+                .await
+                .map_err(ApiError::when_not_found("Message not found"))?;
+            if message.sender_id != Some(user_id) {
+                return Err(ApiError::forbidden("You can edit only your own messages"));
+            }
+            let voice_details: Vec<Option<i32>> = conversation_message_attachments::table
+                .filter(conversation_message_attachments::message_sequence.eq(sequence))
+                .select(conversation_message_attachments::voice_duration_ms)
+                .load(conn)
+                .await?;
+            validate_edit(&text.content, &voice_details)?;
+            let recipients = conversation_participants(conn, conversation_id).await?;
+            if message.content == text.content && message.formatted == text.formatted {
+                return Ok(MessageEdit {
+                    message,
+                    recipients,
+                    unread_for: None,
+                });
+            }
+            let message = diesel::update(conversation_messages::table.find(sequence))
+                .set((
+                    conversation_messages::content.eq(&text.content),
+                    conversation_messages::formatted.eq(text.formatted),
+                    conversation_messages::edited_at.eq(diesel::dsl::now),
+                ))
+                .returning(ConversationMessage::as_returning())
+                .get_result(conn)
+                .await?;
+            let unread_for = mark_edit_unread(conn, &message, &recipients.users).await?;
+            Ok(MessageEdit {
+                message,
+                recipients,
+                unread_for: Some(unread_for),
+            })
+        })
+        .await?;
+
+    let message = edit.message;
+    // Saving the same text again changes nothing, so nobody hears about it.
+    if let Some(unread_for) = edit.unread_for {
+        publish_conversation_change(&state, conversation_id, &edit.recipients);
+        alert_message(
+            &state,
+            &mut conn,
+            &message,
+            &unread_for,
+            MessageAlertKind::Edited,
+        )
+        .await;
+    }
+    let sender_nickname = users::table
+        .find(user_id)
+        .select(users::nickname)
+        .first::<String>(&mut conn)
+        .await?;
+    let reply_to = reply_preview(&mut conn, &message).await?;
+    let reactions = reaction_summaries(&mut conn, Some(user_id), &[sequence])
+        .await?
+        .remove(&sequence)
+        .unwrap_or_default();
+    let attachments = message_attachments(&mut conn, conversation_id, &[sequence])
+        .await?
+        .remove(&sequence)
+        .unwrap_or_default();
+    Ok(Json(message_response(
+        message,
+        sender_nickname,
+        reply_to,
+        reactions,
+        attachments,
+    )))
+}
+
+struct MessageEdit {
+    message: ConversationMessage,
+    recipients: Recipients,
+    /// Who the message became unread for, or `None` when the text did not change.
+    unread_for: Option<Vec<Uuid>>,
+}
+
+// POST /social/conversations/{id}/messages/{sequence}/edit/read
+/// Records that the user saw the new text of an edited message.
+pub(super) async fn mark_message_edit_read(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path((conversation_id, sequence)): Path<(Uuid, i64)>,
+) -> ApiResult<StatusCode> {
+    let mut conn = state.pool.get().await?;
+    authorize_conversation_read(&mut conn, conversation_id, user.id()).await?;
+    if mark_edit_read(&mut conn, conversation_id, sequence, user.id()).await? {
+        // The user's other sessions refresh their unread badges, and the sender their message status.
+        state
+            .social_events
+            .publish([user.id()], SocialResource::Conversations);
+        publish_progress_change(&state, &mut conn, &[conversation_id], Some(user.id())).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // POST /social/conversations/{id}/messages/{sequence}/reactions
@@ -269,6 +407,21 @@ pub(super) async fn list_messages(
         HashMap::new()
     };
 
+    if let ChatActor::User(user) = &actor {
+        let own_sequences = messages
+            .iter()
+            .filter(|(message, _)| message.sender_id == Some(user.id()))
+            .map(|(message, _)| message.sequence)
+            .collect::<Vec<_>>();
+        hold_back_unread_edits(&mut conn, &own_sequences, receipts, &mut own_receipts).await?;
+    }
+    let unread_edit_sequences = match &actor {
+        ChatActor::User(user) if is_latest_page => {
+            unread_edits(&mut conn, conversation_id, user.id()).await?
+        }
+        _ => Vec::new(),
+    };
+
     let sequences = messages
         .iter()
         .map(|(message, _)| message.sequence)
@@ -308,7 +461,14 @@ pub(super) async fn list_messages(
         first_unread_sequence,
         delivered_through_sequence: receipts.delivered_through_sequence,
         read_through_sequence: receipts.read_through_sequence,
+        unread_edit_sequences,
     }))
+}
+
+/// What a message says: its text, and whether that text is Markdown.
+pub(super) struct MessageText {
+    pub(super) content: String,
+    pub(super) formatted: bool,
 }
 
 /// Inserts the message under the sender's current name: a signed-in user's, or a guest's display name with
@@ -322,7 +482,7 @@ pub(super) async fn insert_message(
     conversation_id: Uuid,
     sender: &ChatActor,
     recipients: &Recipients,
-    content: String,
+    text: MessageText,
     reply_to_sequence: Option<i64>,
 ) -> QueryResult<(ConversationMessage, String)> {
     let (sender_id, sender_guest_id, sender_name, sender_nickname) = match sender {
@@ -347,8 +507,9 @@ pub(super) async fn insert_message(
             sender_id,
             sender_guest_id,
             sender_name,
-            content,
+            content: text.content,
             reply_to_sequence,
+            formatted: text.formatted,
         })
         .returning(ConversationMessage::as_returning())
         .get_result(conn)
@@ -434,6 +595,7 @@ async fn reply_previews(
         String,
         Option<String>,
         String,
+        bool,
     )> = conversation_messages::table
         .left_join(users::table.on(users::id.nullable().eq(conversation_messages::sender_id)))
         .filter(conversation_messages::conversation_id.eq(conversation_id))
@@ -445,6 +607,7 @@ async fn reply_previews(
             conversation_messages::sender_name,
             users::nickname.nullable(),
             conversation_messages::content,
+            conversation_messages::formatted,
         ))
         .load(conn)
         .await?;
@@ -475,7 +638,15 @@ async fn reply_previews(
     Ok(rows
         .into_iter()
         .map(
-            |(sequence, sender_id, sender_guest_id, sender_name, sender_nickname, content)| {
+            |(
+                sequence,
+                sender_id,
+                sender_guest_id,
+                sender_name,
+                sender_nickname,
+                content,
+                formatted,
+            )| {
                 (
                     sequence,
                     MessageReplyPreview {
@@ -484,7 +655,7 @@ async fn reply_previews(
                         sender_is_guest: sender_id.is_none(),
                         sender_name,
                         sender_nickname: sender_nickname.unwrap_or_default(),
-                        content: excerpt(&content),
+                        content: excerpt(&plain_text(&content, formatted)),
                         attachment_file_name: attachment_metadata
                             .get(&sequence)
                             .map(|(file_name, _)| file_name.clone()),
@@ -546,15 +717,22 @@ async fn reaction_summaries(
     Ok(summaries)
 }
 
-/// Alerts the other participants about a new message. Runs after the commit, so a failure here
-/// never fails the send. A meeting chat alerts nobody: its readers are in the room, where the chat button
+/// Why an alert is sent: a new message, or an edit of one the recipient had read.
+#[derive(Clone, Copy)]
+pub(super) enum MessageAlertKind {
+    New { has_attachments: bool },
+    Edited,
+}
+
+/// Alerts the other participants about a new or edited message. Runs after the commit, so a failure here
+/// never fails the send or edit. A meeting chat alerts nobody: its readers are in the room, where the chat button
 /// counts new messages.
-pub(super) async fn alert_new_message(
+pub(super) async fn alert_message(
     state: &AppState,
     conn: &mut AsyncPgConnection,
     message: &ConversationMessage,
     participants: &[Uuid],
-    has_attachments: bool,
+    kind: MessageAlertKind,
 ) {
     let conversation = conversations::table
         .find(message.conversation_id)
@@ -598,8 +776,14 @@ pub(super) async fn alert_new_message(
                 sender_name: message.sender_name.clone(),
                 conversation_title,
                 avatar_url,
-                preview: excerpt(&message.content),
-                has_attachments,
+                preview: excerpt(&plain_text(&message.content, message.formatted)),
+                has_attachments: matches!(
+                    kind,
+                    MessageAlertKind::New {
+                        has_attachments: true
+                    }
+                ),
+                edited: matches!(kind, MessageAlertKind::Edited),
             },
         )
         .await;
@@ -692,7 +876,9 @@ pub(super) fn message_response(
         sender_name: message.sender_name,
         sender_nickname,
         content: message.content,
+        formatted: message.formatted,
         created_at: message.created_at,
+        edited_at: message.edited_at,
         reply_to,
         reactions,
         attachments,
@@ -748,6 +934,18 @@ fn validate_message_content(content: &str) -> ApiResult<String> {
     Ok(content.to_string())
 }
 
+/// An edit keeps the rules of sending: text, or at least one attachment. `voice_details` has one entry for each
+/// attachment, set for a voice message.
+fn validate_edit(content: &str, voice_details: &[Option<i32>]) -> ApiResult<()> {
+    if voice_details.iter().any(Option::is_some) {
+        return Err(ApiError::bad_request("A voice message cannot be edited"));
+    }
+    if content.is_empty() && !voice_details.is_empty() {
+        return Ok(());
+    }
+    validate_message_content(content).map(|_| ())
+}
+
 fn validate_message_page(query: ListConversationMessagesQuery) -> ApiResult<(Option<i64>, i64)> {
     if query.before.is_some_and(|sequence| sequence <= 0) {
         return Err(ApiError::bad_request(
@@ -765,7 +963,19 @@ fn validate_message_page(query: ListConversationMessagesQuery) -> ApiResult<(Opt
 mod tests {
     use axum::{http::StatusCode, response::IntoResponse};
 
-    use super::{ListConversationMessagesQuery, validate_message_content, validate_message_page};
+    use super::{
+        ListConversationMessagesQuery, validate_edit, validate_message_content,
+        validate_message_page,
+    };
+
+    #[test]
+    fn an_edit_may_clear_only_the_text_beside_an_attachment() {
+        assert!(validate_edit("new text", &[]).is_ok());
+        assert!(validate_edit("", &[None]).is_ok());
+        assert!(validate_edit("", &[]).is_err());
+        assert!(validate_edit(&"a".repeat(2001), &[None]).is_err());
+        assert!(validate_edit("caption", &[Some(1200)]).is_err());
+    }
 
     #[test]
     fn trims_message_content_without_changing_internal_newlines() {

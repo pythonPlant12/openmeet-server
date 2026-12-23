@@ -11,9 +11,9 @@ use uuid::Uuid;
 
 use super::super::{
     handlers::{
-        Recipients, alert_new_message, authorize_sender, conversation_participants,
-        ensure_message_in_conversation, insert_message, message_response,
-        publish_conversation_change, reply_preview,
+        MessageAlertKind, MessageText, Recipients, alert_message, authorize_sender,
+        conversation_participants, ensure_message_in_conversation, insert_message,
+        message_response, publish_conversation_change, reply_preview,
     },
     models::{
         ConversationMessage, ConversationMessageAttachment, NewConversationMessageAttachment,
@@ -40,6 +40,7 @@ const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_CONTENT_TYPE_BYTES: usize = 255;
 const MAX_REPLY_TO_SEQUENCE_BYTES: usize = 64;
+const MAX_FORMATTED_BYTES: usize = 8;
 const MAX_MESSAGE_CONTENT_BYTES: usize = 8_000;
 const MAX_VOICE_DETAILS_BYTES: usize = 1024;
 const MAX_VOICE_WAVEFORM_BARS: usize = 64;
@@ -66,7 +67,8 @@ struct UploadedAttachment {
 }
 
 // POST /social/conversations/{id}/messages/attachments
-/// Sends a message with files, as multipart: optional `content` and `replyToSequence`, and up to 10 `file`
+/// Sends a message with files, as multipart: optional `content`, `formatted`, and
+/// `replyToSequence`, and up to 10 `file`
 /// fields, each audio file optionally followed by its `voice` details. A guest may send one only in the
 /// meeting chat of the room they are in.
 pub(super) async fn create_message_with_attachments(
@@ -87,7 +89,7 @@ pub(super) async fn create_message_with_attachments(
         )
         .await?;
     }
-    let (content, reply_to_sequence, pending_attachments) =
+    let (text, reply_to_sequence, pending_attachments) =
         parse_attachment_message(multipart, conversation_id).await?;
     if let ChatActor::Guest(guest) = &actor {
         let bytes = pending_attachments
@@ -139,7 +141,7 @@ pub(super) async fn create_message_with_attachments(
                 conversation_id,
                 sender,
                 &recipients,
-                content,
+                text,
                 reply_to_sequence,
             )
             .await?;
@@ -179,12 +181,14 @@ pub(super) async fn create_message_with_attachments(
     };
 
     publish_conversation_change(&state, conversation_id, &recipients);
-    alert_new_message(
+    alert_message(
         &state,
         &mut conn,
         &message,
         &recipients.users,
-        !attachment_responses.is_empty(),
+        MessageAlertKind::New {
+            has_attachments: !attachment_responses.is_empty(),
+        },
     )
     .await;
     let reply_to = reply_preview(&mut conn, &message).await?;
@@ -257,8 +261,9 @@ fn attachment_response(
 async fn parse_attachment_message(
     mut multipart: Multipart,
     conversation_id: Uuid,
-) -> ApiResult<(String, Option<i64>, Vec<PendingAttachment>)> {
+) -> ApiResult<(MessageText, Option<i64>, Vec<PendingAttachment>)> {
     let mut content = None;
+    let mut formatted = false;
     let mut reply_to_sequence = None;
     let mut attachments = Vec::new();
     let mut attachment_bytes = 0;
@@ -282,6 +287,14 @@ async fn parse_attachment_message(
                     String::from_utf8(bytes)
                         .map_err(|_| ApiError::bad_request("content must be valid UTF-8"))?,
                 );
+            }
+            "formatted" => {
+                let bytes = read_multipart_field(field, MAX_FORMATTED_BYTES).await?;
+                formatted = match bytes.as_slice() {
+                    b"true" => true,
+                    b"false" => false,
+                    _ => return Err(ApiError::bad_request("formatted must be true or false")),
+                };
             }
             "replyToSequence" => {
                 if reply_to_sequence.is_some() {
@@ -352,7 +365,11 @@ async fn parse_attachment_message(
             "Message must contain content or an attachment",
         ));
     }
-    Ok((content, reply_to_sequence, attachments))
+    Ok((
+        MessageText { content, formatted },
+        reply_to_sequence,
+        attachments,
+    ))
 }
 
 fn parse_voice_details(bytes: &[u8], content_type: &str) -> ApiResult<VoiceMessageDetails> {

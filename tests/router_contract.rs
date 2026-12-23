@@ -306,6 +306,14 @@ fn signed_in_routes() -> Vec<Route> {
             format!("/social/conversations/{id}/messages"),
             r#"{"content":"hello"}"#,
         ),
+        patch(
+            format!("/social/conversations/{id}/messages/1"),
+            r#"{"content":"edited"}"#,
+        ),
+        post(
+            format!("/social/conversations/{id}/messages/1/edit/read"),
+            "{}",
+        ),
         get(format!("/social/conversations/{id}/shared?kind=media")),
         get(format!("/social/conversations/{id}/shared/counts")),
         multipart(format!("/social/conversations/{id}/messages/attachments")),
