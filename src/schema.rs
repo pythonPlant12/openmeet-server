@@ -45,6 +45,15 @@ diesel::table! {
         created_at -> Timestamptz,
         reply_to_sequence -> Nullable<Int8>,
         sender_guest_id -> Nullable<Uuid>,
+        formatted -> Bool,
+        edited_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    message_edit_unreads (message_sequence, user_id) {
+        message_sequence -> Int8,
+        user_id -> Uuid,
     }
 }
 
@@ -391,6 +400,8 @@ diesel::joinable!(call_sessions -> conversations (conversation_id));
 diesel::joinable!(call_read_states -> call_sessions (call_session_id));
 diesel::joinable!(call_read_states -> users (user_id));
 diesel::joinable!(group_invitations -> conversations (conversation_id));
+diesel::joinable!(message_edit_unreads -> conversation_messages (message_sequence));
+diesel::joinable!(message_edit_unreads -> users (user_id));
 diesel::joinable!(message_reactions -> conversation_messages (message_sequence));
 diesel::joinable!(meeting_participants -> meeting_sessions (meeting_session_id));
 diesel::joinable!(meeting_participants -> users (user_id));
@@ -422,6 +433,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     meeting_room_invitations,
     meeting_rooms,
     meeting_sessions,
+    message_edit_unreads,
     message_reactions,
     notifications,
     permissions,

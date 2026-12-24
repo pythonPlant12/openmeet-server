@@ -19,6 +19,9 @@ pub(crate) struct ConversationMessage {
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) reply_to_sequence: Option<i64>,
     pub(crate) sender_guest_id: Option<Uuid>,
+    /// `content` is Markdown from the formatting editor; otherwise it is shown exactly as typed.
+    pub(crate) formatted: bool,
+    pub(crate) edited_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Insertable)]
@@ -30,6 +33,7 @@ pub(crate) struct NewConversationMessage {
     pub(crate) sender_name: String,
     pub(crate) content: String,
     pub(crate) reply_to_sequence: Option<i64>,
+    pub(crate) formatted: bool,
 }
 
 /// A file attached to a message, stored under `storage_key`. Voice messages also record their length and

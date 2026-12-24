@@ -167,6 +167,7 @@ async fn attachment_page(
                     ),
                 }),
                 content: None,
+                formatted: None,
             },
         )
         .collect();
@@ -186,6 +187,7 @@ async fn link_page(
         String,
         DateTime<Utc>,
         String,
+        bool,
     )> = messages::table
         .filter(messages::conversation_id.eq(conversation_id))
         .filter(messages::sequence.lt(before))
@@ -199,6 +201,7 @@ async fn link_page(
             messages::sender_name,
             messages::created_at,
             messages::content,
+            messages::formatted,
         ))
         .load(conn)
         .await?;
@@ -211,7 +214,15 @@ async fn link_page(
     let items = rows
         .into_iter()
         .map(
-            |(sequence, sender_id, sender_guest_id, sender_name, created_at, content)| {
+            |(
+                sequence,
+                sender_id,
+                sender_guest_id,
+                sender_name,
+                created_at,
+                content,
+                formatted,
+            )| {
                 SharedMediaItem {
                     sequence,
                     sender_id: sender_key(sender_id, sender_guest_id),
@@ -220,6 +231,7 @@ async fn link_page(
                     created_at,
                     attachment: None,
                     content: Some(content),
+                    formatted: Some(formatted),
                 }
             },
         )

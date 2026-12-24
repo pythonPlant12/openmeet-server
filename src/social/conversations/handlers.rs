@@ -30,7 +30,7 @@ use crate::{
     },
     social::{
         events::services::SocialResource, friends::services::are_friends,
-        users::services::ensure_user_exists,
+        messages::services::mark_all_edits_read, users::services::ensure_user_exists,
     },
 };
 
@@ -343,7 +343,9 @@ pub(super) async fn mark_conversation_read(
             return Ok(StatusCode::NO_CONTENT);
         }
     };
-    let advanced = mark_read(&mut conn, conversation_id, user_id, latest_sequence).await?;
+    let saw_edits = mark_all_edits_read(&mut conn, conversation_id, user_id).await?;
+    let advanced =
+        mark_read(&mut conn, conversation_id, user_id, latest_sequence).await? || saw_edits;
     // Other open sessions of the same user refresh their unread badges, and the senders their message status.
     state
         .social_events

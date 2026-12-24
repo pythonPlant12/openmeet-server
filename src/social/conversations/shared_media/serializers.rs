@@ -37,6 +37,9 @@ pub(super) struct SharedMediaItem {
     /// The message text, set for links only; the client finds the links in it as the chat does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) content: Option<String>,
+    /// `content` is in the formatted messages' stored form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) formatted: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]

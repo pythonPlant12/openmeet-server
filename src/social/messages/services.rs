@@ -12,6 +12,8 @@ use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+// The plain text of a message, as quotes, alerts, and the conversations list show it.
+pub(crate) use super::formatting::plain_text;
 use super::{
     models::{ConversationMessage, NewConversationMessage},
     recipients::record_meeting_message_recipients,
@@ -27,7 +29,7 @@ use crate::{
     rooms::meetings::services::{LiveRoom, notify_meeting_chat_guests},
     schema::{
         conversation_members, conversation_message_attachments, conversation_messages,
-        conversations, users,
+        conversations, message_edit_unreads, users,
     },
     social::{
         conversations::{
@@ -101,6 +103,26 @@ pub(crate) fn excerpt(content: &str) -> String {
     preview
 }
 
+/// Marks every edited message of the conversation as seen by the user, as marking the conversation read does.
+/// Returns whether any was unread. The caller has authorized the user.
+pub(crate) async fn mark_all_edits_read(
+    conn: &mut AsyncPgConnection,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> QueryResult<bool> {
+    let in_conversation = conversation_messages::table
+        .filter(conversation_messages::conversation_id.eq(conversation_id))
+        .select(conversation_messages::sequence);
+    let deleted = diesel::delete(
+        message_edit_unreads::table
+            .filter(message_edit_unreads::user_id.eq(user_id))
+            .filter(message_edit_unreads::message_sequence.eq_any(in_conversation)),
+    )
+    .execute(conn)
+    .await?;
+    Ok(deleted > 0)
+}
+
 /// Reactions are emoji: short, with no letters, spaces, or control characters. Returns the trimmed emoji.
 pub(crate) fn validate_reaction(emoji: &str) -> ApiResult<String> {
     let emoji = emoji.trim();
@@ -163,7 +185,9 @@ pub(crate) struct ConversationMessageResponse {
     pub(crate) sender_name: String,
     pub(crate) sender_nickname: String,
     pub(crate) content: String,
+    pub(crate) formatted: bool,
     pub(crate) created_at: DateTime<Utc>,
+    pub(crate) edited_at: Option<DateTime<Utc>>,
     pub(crate) reply_to: Option<MessageReplyPreview>,
     pub(crate) reactions: Vec<MessageReactionSummary>,
     pub(crate) attachments: Vec<MessageAttachmentResponse>,
@@ -198,6 +222,12 @@ pub(crate) struct MessageReactionSummary {
     pub(crate) reacted_by_me: bool,
 }
 
+/// What a message says: its text, and whether that text is Markdown.
+pub(crate) struct MessageText {
+    pub(crate) content: String,
+    pub(crate) formatted: bool,
+}
+
 /// Inserts the message under the sender's current name: a signed-in user's, or a guest's display name with
 /// their in-room ID and no account. Returns it with the sender's nickname, empty for a guest. The caller has
 /// authorized the sender and checked the reply target. A signed-in sender's own device has the message, so
@@ -209,7 +239,7 @@ pub(crate) async fn insert_message(
     conversation_id: Uuid,
     sender: &ChatActor,
     recipients: &Recipients,
-    content: String,
+    text: MessageText,
     reply_to_sequence: Option<i64>,
 ) -> QueryResult<(ConversationMessage, String)> {
     let (sender_id, sender_guest_id, sender_name, sender_nickname) = match sender {
@@ -234,8 +264,9 @@ pub(crate) async fn insert_message(
             sender_id,
             sender_guest_id,
             sender_name,
-            content,
+            content: text.content,
             reply_to_sequence,
+            formatted: text.formatted,
         })
         .returning(ConversationMessage::as_returning())
         .get_result(conn)
@@ -314,6 +345,7 @@ pub(crate) async fn reply_previews(
         String,
         Option<String>,
         String,
+        bool,
     )> = conversation_messages::table
         .left_join(users::table.on(users::id.nullable().eq(conversation_messages::sender_id)))
         .filter(conversation_messages::conversation_id.eq(conversation_id))
@@ -325,6 +357,7 @@ pub(crate) async fn reply_previews(
             conversation_messages::sender_name,
             users::nickname.nullable(),
             conversation_messages::content,
+            conversation_messages::formatted,
         ))
         .load(conn)
         .await?;
@@ -355,7 +388,15 @@ pub(crate) async fn reply_previews(
     Ok(rows
         .into_iter()
         .map(
-            |(sequence, sender_id, sender_guest_id, sender_name, sender_nickname, content)| {
+            |(
+                sequence,
+                sender_id,
+                sender_guest_id,
+                sender_name,
+                sender_nickname,
+                content,
+                formatted,
+            )| {
                 (
                     sequence,
                     MessageReplyPreview {
@@ -364,7 +405,7 @@ pub(crate) async fn reply_previews(
                         sender_is_guest: sender_id.is_none(),
                         sender_name,
                         sender_nickname: sender_nickname.unwrap_or_default(),
-                        content: excerpt(&content),
+                        content: excerpt(&plain_text(&content, formatted)),
                         attachment_file_name: attachment_metadata
                             .get(&sequence)
                             .map(|(file_name, _)| file_name.clone()),
@@ -378,15 +419,22 @@ pub(crate) async fn reply_previews(
         .collect())
 }
 
-/// Alerts the other participants about a new message. Runs after the commit, so a failure here
-/// never fails the send. A meeting chat alerts nobody: its readers are in the room, where the chat button
+/// Why an alert is sent: a new message, or an edit of one the recipient had read.
+#[derive(Clone, Copy)]
+pub(crate) enum MessageAlertKind {
+    New { has_attachments: bool },
+    Edited,
+}
+
+/// Alerts the other participants about a new or edited message. Runs after the commit, so a failure here
+/// never fails the send or edit. A meeting chat alerts nobody: its readers are in the room, where the chat button
 /// counts new messages.
-pub(crate) async fn alert_new_message(
+pub(crate) async fn alert_message(
     state: &AppState,
     conn: &mut AsyncPgConnection,
     message: &ConversationMessage,
     participants: &[Uuid],
-    has_attachments: bool,
+    kind: MessageAlertKind,
 ) {
     let conversation = conversations::table
         .find(message.conversation_id)
@@ -430,8 +478,14 @@ pub(crate) async fn alert_new_message(
                 sender_name: message.sender_name.clone(),
                 conversation_title,
                 avatar_url,
-                preview: excerpt(&message.content),
-                has_attachments,
+                preview: excerpt(&plain_text(&message.content, message.formatted)),
+                has_attachments: matches!(
+                    kind,
+                    MessageAlertKind::New {
+                        has_attachments: true
+                    }
+                ),
+                edited: matches!(kind, MessageAlertKind::Edited),
             },
         )
         .await;
@@ -525,7 +579,9 @@ pub(crate) fn message_response(
         sender_name: message.sender_name,
         sender_nickname,
         content: message.content,
+        formatted: message.formatted,
         created_at: message.created_at,
+        edited_at: message.edited_at,
         reply_to,
         reactions,
         attachments,

@@ -50,6 +50,8 @@ pub enum SocialAlert {
         avatar_url: Option<String>,
         preview: String,
         has_attachments: bool,
+        /// The message was edited after the recipient had read it.
+        edited: bool,
     },
     IncomingCall {
         call_id: Uuid,
