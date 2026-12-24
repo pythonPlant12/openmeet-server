@@ -28,7 +28,8 @@ use super::{
         MessageReactionSummary, MessageText, Recipients, VoiceMessageDetails, alert_message,
         attachment_url, authorize_sender, conversation_participants,
         ensure_message_in_conversation, insert_message, message_response,
-        publish_conversation_change, reply_preview, reply_previews, validate_reaction,
+        publish_conversation_change, reply_preview, reply_previews, validate_message_size,
+        validate_reaction,
     },
 };
 use crate::{
@@ -570,11 +571,9 @@ async fn message_attachments(
 }
 
 fn validate_message_content(content: &str) -> ApiResult<String> {
-    let content = content.trim();
-    if !(1..=2000).contains(&content.chars().count()) {
-        return Err(ApiError::bad_request(
-            "Message content must contain 1 to 2000 characters",
-        ));
+    let content = validate_message_size(content)?;
+    if content.is_empty() {
+        return Err(ApiError::bad_request("Message content must not be empty"));
     }
     Ok(content.to_string())
 }
@@ -608,6 +607,7 @@ fn validate_message_page(query: ListConversationMessagesQuery) -> ApiResult<(Opt
 mod tests {
     use axum::{http::StatusCode, response::IntoResponse};
 
+    use super::super::services::MAX_MESSAGE_CHARS;
     use super::{
         ListConversationMessagesQuery, validate_edit, validate_message_content,
         validate_message_page,
@@ -618,7 +618,7 @@ mod tests {
         assert!(validate_edit("new text", &[]).is_ok());
         assert!(validate_edit("", &[None]).is_ok());
         assert!(validate_edit("", &[]).is_err());
-        assert!(validate_edit(&"a".repeat(2001), &[None]).is_err());
+        assert!(validate_edit(&"a".repeat(MAX_MESSAGE_CHARS + 1), &[None]).is_err());
         assert!(validate_edit("caption", &[Some(1200)]).is_err());
     }
 
@@ -634,8 +634,10 @@ mod tests {
     fn rejects_empty_and_oversized_message_content() {
         assert_eq!(validate_message_content("a").unwrap(), "a");
         assert_eq!(
-            validate_message_content(&"a".repeat(2000)).unwrap().len(),
-            2000
+            validate_message_content(&"a".repeat(MAX_MESSAGE_CHARS))
+                .unwrap()
+                .len(),
+            MAX_MESSAGE_CHARS
         );
         assert_eq!(
             validate_message_content(" \n\t ")
@@ -645,7 +647,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            validate_message_content(&"a".repeat(2001))
+            validate_message_content(&"a".repeat(MAX_MESSAGE_CHARS + 1))
                 .unwrap_err()
                 .into_response()
                 .status(),

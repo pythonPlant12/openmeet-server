@@ -2,11 +2,19 @@
 //! formatting. Formatted messages use the small Markdown subset that
 //! the client writes in `src/lib/message-format.ts`: a backslash escapes a marker. The two must agree.
 
-/// The message as plain text: without markers when it is formatted, and unchanged when it is not.
+/// Previews show far less than this. Reading more would let one long message of unfinished markers cost much time.
+const PREVIEW_SOURCE_CHARS: usize = 2000;
+
+/// The start of the message as plain text, long enough for any preview: without markers when it is formatted, and
+/// unchanged when it is not.
 pub(crate) fn plain_text(content: &str, formatted: bool) -> String {
     if !formatted {
         return content.to_string();
     }
+    let content = content
+        .char_indices()
+        .nth(PREVIEW_SOURCE_CHARS)
+        .map_or(content, |(end, _)| &content[..end]);
     let mut lines = Vec::new();
     let mut fence: Option<usize> = None;
     for line in content.lines() {
@@ -28,8 +36,14 @@ pub(crate) fn plain_text(content: &str, formatted: bool) -> String {
     text.trim().to_string()
 }
 
-/// The line without the marker of a quote, list, or to-do item.
+/// The line without the marker of a heading, quote, list, or to-do item.
 fn block_text(line: &str) -> &str {
+    if let Some(heading) = ["# ", "## ", "### "]
+        .iter()
+        .find_map(|marker| line.strip_prefix(marker))
+    {
+        return heading;
+    }
     let mut text = line.trim_start();
     while let Some(quoted) = text.strip_prefix('>') {
         text = quoted.trim_start();
@@ -156,6 +170,14 @@ mod tests {
         assert_eq!(
             plain_text("> quoted\n- one\n1. two\n- [x] done\n\\- typed", true),
             "quoted\none\n1. two\ndone\n- typed"
+        );
+    }
+
+    #[test]
+    fn drops_heading_markers_and_keeps_typed_hashes() {
+        assert_eq!(
+            plain_text("# One\n### **Three**\n\\# typed\n#tag\n#### four", true),
+            "One\nThree\n# typed\n#tag\n#### four"
         );
     }
 

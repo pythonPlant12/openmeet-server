@@ -14,10 +14,11 @@ use super::super::{
         ConversationMessage, ConversationMessageAttachment, NewConversationMessageAttachment,
     },
     services::{
-        ConversationMessageResponse, MessageAlertKind, MessageAttachmentResponse, MessageText,
-        Recipients, VoiceMessageDetails, alert_message, attachment_url, authorize_sender,
-        conversation_participants, ensure_message_in_conversation, insert_message,
-        message_response, publish_conversation_change, reply_preview,
+        ConversationMessageResponse, MAX_MESSAGE_CHARS, MessageAlertKind,
+        MessageAttachmentResponse, MessageText, Recipients, VoiceMessageDetails, alert_message,
+        attachment_url, authorize_sender, conversation_participants,
+        ensure_message_in_conversation, insert_message, message_response,
+        publish_conversation_change, reply_preview, validate_message_size,
     },
 };
 use crate::{
@@ -40,7 +41,8 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 const MAX_CONTENT_TYPE_BYTES: usize = 255;
 const MAX_REPLY_TO_SEQUENCE_BYTES: usize = 64;
 const MAX_FORMATTED_BYTES: usize = 8;
-const MAX_MESSAGE_CONTENT_BYTES: usize = 8_000;
+/// A character takes up to four bytes.
+const MAX_MESSAGE_CONTENT_BYTES: usize = MAX_MESSAGE_CHARS * 4;
 const MAX_VOICE_DETAILS_BYTES: usize = 1024;
 const MAX_VOICE_WAVEFORM_BARS: usize = 64;
 const MAX_VOICE_DURATION_MS: i32 = 60 * 60 * 1000;
@@ -384,7 +386,7 @@ async fn parse_attachment_message(
         }
     }
 
-    let content = validate_attachment_content(content.as_deref().unwrap_or_default())?;
+    let content = validate_message_size(content.as_deref().unwrap_or_default())?.to_string();
     if content.is_empty() && attachments.is_empty() {
         return Err(ApiError::bad_request(
             "Message must contain content or an attachment",
@@ -474,16 +476,6 @@ async fn delete_uploaded_attachments(storage: &dyn ObjectStorage, keys: &[String
     }
 }
 
-fn validate_attachment_content(content: &str) -> ApiResult<String> {
-    let content = content.trim();
-    if content.chars().count() > 2000 {
-        return Err(ApiError::bad_request(
-            "Message content must not exceed 2000 characters",
-        ));
-    }
-    Ok(content.to_string())
-}
-
 fn parse_reply_to_sequence(value: &str) -> ApiResult<i64> {
     value
         .trim()
@@ -552,7 +544,7 @@ mod tests {
 
     use super::{
         content_disposition, parse_reply_to_sequence, parse_voice_details,
-        validate_attachment_content, validate_attachment_metadata,
+        validate_attachment_metadata,
     };
 
     #[test]
@@ -591,8 +583,6 @@ mod tests {
 
     #[test]
     fn validates_attachment_message_fields() {
-        assert_eq!(validate_attachment_content("  hello  ").unwrap(), "hello");
-        assert!(validate_attachment_content(&"a".repeat(2001)).is_err());
         assert_eq!(parse_reply_to_sequence(" 42 ").unwrap(), 42);
         assert!(parse_reply_to_sequence("0").is_err());
         assert!(parse_reply_to_sequence("nope").is_err());
