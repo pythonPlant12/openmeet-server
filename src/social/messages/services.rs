@@ -41,6 +41,12 @@ use crate::{
     },
 };
 
+/// The most lines a message may hold: 2000 of text or code, and some for the marks around code. The client's
+/// `message-format.ts` holds the same limits.
+const MAX_MESSAGE_LINES: usize = 2010;
+/// Bounds the size of a message whose lines are very long. The `conversation_messages_content_length` constraint
+/// holds the same limit.
+pub(crate) const MAX_MESSAGE_CHARS: usize = 200_000;
 const REPLY_PREVIEW_CHARACTERS: usize = 140;
 const MAX_REACTION_BYTES: usize = 32;
 const DELETED_USER_NAME: &str = "Deleted user";
@@ -91,6 +97,17 @@ pub(crate) fn sender_key(sender_id: Option<Uuid>, sender_guest_id: Option<Uuid>)
 /// The URL an attachment downloads from.
 pub(crate) fn attachment_url(conversation_id: Uuid, attachment_id: Uuid) -> String {
     format!("/social/conversations/{conversation_id}/attachments/{attachment_id}")
+}
+
+/// The trimmed text of a message, which may be empty beside attachments, when it is within the limits.
+pub(crate) fn validate_message_size(content: &str) -> ApiResult<&str> {
+    let content = content.trim();
+    if content.lines().count() > MAX_MESSAGE_LINES || content.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "Message content must not exceed {MAX_MESSAGE_LINES} lines or {MAX_MESSAGE_CHARS} characters"
+        )));
+    }
+    Ok(content)
 }
 
 /// The start of a message for a quote or an alert, with an ellipsis when it is cut.
@@ -595,7 +612,19 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::{MessageReplyPreview, excerpt, validate_reaction};
+    use super::{
+        MAX_MESSAGE_CHARS, MAX_MESSAGE_LINES, MessageReplyPreview, excerpt, validate_message_size,
+        validate_reaction,
+    };
+
+    #[test]
+    fn limits_a_message_by_its_lines_and_its_size() {
+        assert_eq!(validate_message_size("  ").unwrap(), "");
+        assert!(validate_message_size(&"a\n".repeat(MAX_MESSAGE_LINES)).is_ok());
+        assert!(validate_message_size(&"a\n".repeat(MAX_MESSAGE_LINES + 1)).is_err());
+        assert!(validate_message_size(&"é".repeat(MAX_MESSAGE_CHARS)).is_ok());
+        assert!(validate_message_size(&"é".repeat(MAX_MESSAGE_CHARS + 1)).is_err());
+    }
 
     #[test]
     fn accepts_emoji_reactions_only() {
