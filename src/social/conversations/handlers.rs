@@ -15,9 +15,9 @@ use super::{
     },
     services::{
         ConversationAccess, ConversationKind, ConversationResponse, authorize_chat_actor,
-        authorize_listed_conversation, conversation_response, guest_conversation,
-        mark_guest_delivered, mark_guest_read, mark_read, publish_progress_change, unpin,
-        user_conversation, user_conversations,
+        authorize_listed_conversation, conversation_live_room, conversation_response,
+        guest_conversation, mark_guest_delivered, mark_guest_read, mark_read,
+        publish_progress_change, unpin, user_conversation, user_conversations,
     },
 };
 use crate::{
@@ -53,7 +53,10 @@ pub(super) async fn get_conversation(
 ) -> ApiResult<Json<ConversationResponse>> {
     let mut conn = state.pool.get().await?;
     let conversation = match &actor {
-        ChatActor::User(user) => user_conversation(&mut conn, conversation_id, user.id()).await?,
+        ChatActor::User(user) => {
+            let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
+            user_conversation(&mut conn, &live, conversation_id, user.id()).await?
+        }
         ChatActor::Guest(guest) => guest_conversation(&mut conn, conversation_id, guest).await?,
     };
     Ok(Json(conversation))
@@ -309,7 +312,15 @@ pub(super) async fn mark_conversation_read(
     Path(conversation_id): Path<Uuid>,
 ) -> ApiResult<StatusCode> {
     let mut conn = state.pool.get().await?;
-    authorize_chat_actor(&mut conn, conversation_id, &actor, ConversationAccess::Read).await?;
+    let live = conversation_live_room(&mut conn, &state.room_repo, conversation_id).await?;
+    authorize_chat_actor(
+        &mut conn,
+        &live,
+        conversation_id,
+        &actor,
+        ConversationAccess::Read,
+    )
+    .await?;
     let latest_sequence: Option<i64> = conversation_messages::table
         .filter(conversation_messages::conversation_id.eq(conversation_id))
         .select(diesel::dsl::max(conversation_messages::sequence))

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -35,7 +35,14 @@ use webrtc::track::track_remote::TrackRemote;
 
 const MUTE_RATE_LIMIT: usize = 10;
 const MUTE_RATE_WINDOW: Duration = Duration::from_secs(5);
-const SIGNALING_PROTOCOL_VERSION: u16 = 2;
+/// Receive layer choices a connection may send at once (a large grid re-choosing every tile), and how many
+/// a second come back after that. Each choice can make the SFU ask a sender for a keyframe.
+const RECEIVE_LAYER_BURST: f64 = 30.0;
+const RECEIVE_LAYER_PER_SECOND: f64 = 10.0;
+/// Bump with every change to the signaling messages, on both sides (`openmeet-client/src/services/signaling.ts`),
+/// so an old client is refused instead of misreading messages. 3: room chat moved to meeting chats
+/// (`meetingChatChanged`, `joined.guestChatToken`), and `setReceiveLayer`.
+const SIGNALING_PROTOCOL_VERSION: u16 = 3;
 const MAX_SIGNALING_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
@@ -164,7 +171,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     let mut current_room_id: Option<String> = None;
     let mut participant_name: Option<String> = None;
     let mut identity = SessionIdentity::default();
-    let mut recent_mutes = VecDeque::with_capacity(MUTE_RATE_LIMIT);
+    let mut budgets = ConnectionBudgets::new();
 
     // Clone for use in recv_task (Arc clone is cheap, String clone is needed)
     let room_repo_clone = Arc::clone(&room_repo);
@@ -229,7 +236,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 &mut participant_name,
                                 &tx,
                                 &room_repo_clone,
-                                &mut recent_mutes,
+                                &mut budgets,
                                 &state.pool,
                                 &state.meeting_recorder,
                                 &state.guest_passes,
@@ -297,14 +304,20 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     gauge!("sfu_active_connections").decrement(1.0);
 }
 
+fn check_protocol_version(protocol_version: u16) -> Result<(), String> {
+    if protocol_version == SIGNALING_PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err("Unsupported signaling protocol".to_string())
+    }
+}
+
 async fn authenticate_session(
     state: &AppState,
     protocol_version: u16,
     access_token: Option<&str>,
 ) -> Result<SessionIdentity, String> {
-    if protocol_version != SIGNALING_PROTOCOL_VERSION {
-        return Err("Unsupported signaling protocol".to_string());
-    }
+    check_protocol_version(protocol_version)?;
 
     let Some(access_token) = access_token else {
         return Ok(SessionIdentity {
@@ -394,6 +407,51 @@ fn allow_sender_mute(recent: &mut VecDeque<Instant>) -> bool {
     true
 }
 
+/// Per-connection token bucket for receive layer choices.
+struct ReceiveLayerBudget {
+    tokens: f64,
+    refilled_at: Instant,
+}
+
+impl ReceiveLayerBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: RECEIVE_LAYER_BURST,
+            refilled_at: now,
+        }
+    }
+
+    /// Whether another choice is allowed now; spends one when it is.
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.refilled_at)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * RECEIVE_LAYER_PER_SECOND).min(RECEIVE_LAYER_BURST);
+        self.refilled_at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The limits on what one connection may send often.
+struct ConnectionBudgets {
+    mutes: VecDeque<Instant>,
+    receive_layers: ReceiveLayerBudget,
+}
+
+impl ConnectionBudgets {
+    fn new() -> Self {
+        Self {
+            mutes: VecDeque::with_capacity(MUTE_RATE_LIMIT),
+            receive_layers: ReceiveLayerBudget::new(Instant::now()),
+        }
+    }
+}
+
 /// Handle individual signaling messages
 async fn handle_message(
     message: SignalingMessage,
@@ -402,7 +460,7 @@ async fn handle_message(
     participant_name: &mut Option<String>,
     tx: &mpsc::UnboundedSender<SignalingMessage>,
     room_repo: &Arc<dyn RoomRepository>,
-    recent_mutes: &mut VecDeque<Instant>,
+    budgets: &mut ConnectionBudgets,
     pool: &crate::db::DbPool,
     meeting_recorder: &MeetingRecorder,
     guest_passes: &GuestPasses,
@@ -1658,7 +1716,7 @@ async fn handle_message(
             {
                 return;
             }
-            if !allow_sender_mute(recent_mutes) {
+            if !allow_sender_mute(&mut budgets.mutes) {
                 warn!("Rate-limited mute from {}", participant_id);
                 return;
             }
@@ -1683,6 +1741,13 @@ async fn handle_message(
             let Some(room_id) = current_room_id else {
                 return;
             };
+            if !budgets.receive_layers.allow(Instant::now()) {
+                debug!(
+                    "Dropped receive layer from {} for {}: too many choices",
+                    participant_id, target_id
+                );
+                return;
+            }
             let Some(room_lock) = room_repo.get_room(room_id).await else {
                 return;
             };
@@ -1691,12 +1756,12 @@ async fn handle_message(
                 return;
             }
             if room.choose_receive_layer(participant_id, &target_id, layer.target()) {
-                info!(
+                debug!(
                     "{} receives {:?} of {} in room {}",
                     participant_id, layer, target_id, room_id
                 );
             } else {
-                warn!(
+                debug!(
                     "Ignored receive layer from {} for {} in room {}",
                     participant_id, target_id, room_id
                 );
@@ -1706,5 +1771,36 @@ async fn handle_message(
         _ => {
             warn!("Unhandled message type from {}", participant_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{ReceiveLayerBudget, check_protocol_version};
+
+    #[test]
+    fn clients_from_before_meeting_chats_and_receive_layers_are_refused() {
+        assert!(check_protocol_version(2).is_err());
+        assert!(check_protocol_version(3).is_ok());
+    }
+
+    #[test]
+    fn receive_layer_choices_allow_a_burst_then_a_steady_rate() {
+        let start = Instant::now();
+        let mut budget = ReceiveLayerBudget::new(start);
+
+        let burst = (0..100).filter(|_| budget.allow(start)).count();
+        assert_eq!(burst, 30);
+        assert!(!budget.allow(start + Duration::from_millis(50)));
+
+        // Ten more choices a second come back, up to the burst.
+        let second = start + Duration::from_secs(1);
+        let refilled = (0..100).filter(|_| budget.allow(second)).count();
+        assert_eq!(refilled, 10);
+        let much_later = start + Duration::from_secs(60);
+        let full = (0..100).filter(|_| budget.allow(much_later)).count();
+        assert_eq!(full, 30);
     }
 }

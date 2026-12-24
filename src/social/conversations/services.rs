@@ -3,7 +3,10 @@
 //! progress, meeting chats, and every write that groups, messages, meetings, and account deletion make to
 //! the conversation tables.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use chrono::{DateTime, Utc};
 use diesel::{
@@ -25,7 +28,7 @@ use crate::{
     rooms::{
         calls::services::{LiveCallResponse, live_calls_for_conversations},
         meetings::services::{
-            authorize_meeting_chat, authorize_meeting_chat_guest, meeting_chat_recipients,
+            LiveRoom, authorize_meeting_chat, authorize_meeting_chat_guest,
             notify_meeting_chat_guests,
         },
     },
@@ -33,6 +36,7 @@ use crate::{
         conversation_guest_read_states, conversation_hidden_states, conversation_members,
         conversation_messages, conversation_pins, conversations, message_edit_unreads,
     },
+    sfu::repository::RoomRepository,
     social::{
         events::services::SocialResource,
         groups::services::GroupAccessPolicy,
@@ -228,10 +232,11 @@ pub(crate) async fn user_conversations(
 /// with 404 for an unknown conversation and 403 when the user may not read it.
 pub(crate) async fn user_conversation(
     conn: &mut AsyncPgConnection,
+    live: &LiveRoom,
     conversation_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<ConversationResponse> {
-    authorize_conversation_read(conn, conversation_id, user_id).await?;
+    authorize_conversation_read(conn, live, conversation_id, user_id).await?;
     let conversation: Conversation = conversations::table
         .find(conversation_id)
         .select(Conversation::as_select())
@@ -369,34 +374,74 @@ pub(crate) enum ConversationAccess {
     Write,
 }
 
+/// Who is in the live room of the conversation now when it is a meeting chat, empty otherwise. The meeting chat
+/// rules need it: read it before opening a transaction, since reading it waits for the room lock.
+pub(crate) async fn conversation_live_room(
+    conn: &mut AsyncPgConnection,
+    room_repo: &Arc<dyn RoomRepository>,
+    conversation_id: Uuid,
+) -> QueryResult<LiveRoom> {
+    let room_id = conversations::table
+        .find(conversation_id)
+        .select(conversations::meeting_room_id)
+        .first::<Option<String>>(conn)
+        .await
+        .optional()?
+        .flatten();
+    Ok(match room_id {
+        Some(room_id) => LiveRoom::read(room_repo, &room_id).await,
+        None => LiveRoom::default(),
+    })
+}
+
 /// Checks that the user may read and write the conversation: a member of a group, one of the two users of
-/// a direct conversation, or someone the meeting chat rules allow. Returns the conversation's kind. Fails
-/// with 404 for an unknown conversation and 403 otherwise.
+/// a direct conversation, or someone the meeting chat rules allow, given who is in its room (`live`, from
+/// [`conversation_live_room`]). Returns the conversation's kind. Fails with 404 for an unknown conversation
+/// and 403 otherwise.
 pub(crate) async fn authorize_conversation_access(
     conn: &mut AsyncPgConnection,
+    live: &LiveRoom,
     conversation_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<ConversationKind> {
-    authorize_conversation(conn, conversation_id, user_id, ConversationAccess::Write).await
+    authorize_conversation(
+        conn,
+        live,
+        conversation_id,
+        user_id,
+        ConversationAccess::Write,
+    )
+    .await
 }
 
 /// Like [`authorize_conversation_access`], for reading only.
 pub(crate) async fn authorize_conversation_read(
     conn: &mut AsyncPgConnection,
+    live: &LiveRoom,
     conversation_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<ConversationKind> {
-    authorize_conversation(conn, conversation_id, user_id, ConversationAccess::Read).await
+    authorize_conversation(
+        conn,
+        live,
+        conversation_id,
+        user_id,
+        ConversationAccess::Read,
+    )
+    .await
 }
 
 /// Like [`authorize_conversation_access`], for the user's own settings of a conversation in their list, such
-/// as pins and segments. A meeting chat is never in the list, so it fails with 400.
+/// as pins and segments. A meeting chat is never in the list, so it fails with 400 for a person who may read
+/// it. It needs no live room, so it may run inside a transaction.
 pub(crate) async fn authorize_listed_conversation(
     conn: &mut AsyncPgConnection,
     conversation_id: Uuid,
     user_id: Uuid,
 ) -> ApiResult<()> {
-    match authorize_conversation_access(conn, conversation_id, user_id).await? {
+    // Groups and direct conversations allow reading and writing to the same people.
+    let live = LiveRoom::default();
+    match authorize_conversation_read(conn, &live, conversation_id, user_id).await? {
         ConversationKind::Meeting => Err(ApiError::bad_request(
             "A meeting chat is not in the conversations list",
         )),
@@ -406,16 +451,18 @@ pub(crate) async fn authorize_listed_conversation(
 
 /// Checks that whoever uses a meeting chat route may read or write the conversation: a signed-in user by the
 /// rules of [`authorize_conversation_access`], or a guest only in the meeting chat of the room their pass is
-/// for. Returns the conversation's kind. Fails with 404 for an unknown conversation and 403 otherwise.
+/// for, while their connection is in it. Returns the conversation's kind. Fails with 404 for an unknown
+/// conversation and 403 otherwise.
 pub(crate) async fn authorize_chat_actor(
     conn: &mut AsyncPgConnection,
+    live: &LiveRoom,
     conversation_id: Uuid,
     actor: &ChatActor,
     access: ConversationAccess,
 ) -> ApiResult<ConversationKind> {
     match actor {
         ChatActor::User(user) => {
-            authorize_conversation(conn, conversation_id, user.id(), access).await
+            authorize_conversation(conn, live, conversation_id, user.id(), access).await
         }
         ChatActor::Guest(guest) => {
             authorize_guest_conversation(conn, conversation_id, guest).await?;
@@ -474,6 +521,7 @@ pub(crate) async fn guest_conversation(
 
 async fn authorize_conversation(
     conn: &mut AsyncPgConnection,
+    live: &LiveRoom,
     conversation_id: Uuid,
     user_id: Uuid,
     access: ConversationAccess,
@@ -513,36 +561,43 @@ async fn authorize_conversation(
                 .meeting_room_id
                 .as_deref()
                 .ok_or_else(|| ApiError::internal("meeting chat without a room"))?;
-            authorize_meeting_chat(conn, room_id, user_id, access).await?;
+            authorize_meeting_chat(conn, live, room_id, user_id, access).await?;
             Ok(ConversationKind::Meeting)
         }
         None => Err(ApiError::internal("invalid conversation kind")),
     }
 }
 
-/// The meeting chat of the room, created by `creator_id` if the room has none yet. Every session of the room
-/// reuses it. The caller has authorized the user with `authorize_meeting_chat` and checked that the room is
-/// a meeting, not a call.
+/// The meeting chat of the room, created by `creator` if the room has none yet and a creator is given (see
+/// `meeting_chat_creator`). Every session of the room reuses it. `None` when the room has no meeting chat and
+/// nobody creates it; otherwise also whether this call created it. The caller has authorized the opener and
+/// checked that the room is a meeting, not a call.
 pub(crate) async fn meeting_chat(
     conn: &mut AsyncPgConnection,
     room_id: &str,
-    creator_id: Uuid,
-) -> QueryResult<Conversation> {
-    diesel::insert_into(conversations::table)
-        .values((
-            conversations::kind.eq("meeting"),
-            conversations::creator_id.eq(creator_id),
-            conversations::meeting_room_id.eq(room_id),
-        ))
-        .on_conflict(conversations::meeting_room_id)
-        .do_nothing()
-        .execute(conn)
-        .await?;
-    conversations::table
+    creator: Option<Uuid>,
+) -> QueryResult<Option<(Conversation, bool)>> {
+    let mut created = false;
+    if let Some(creator_id) = creator {
+        created = diesel::insert_into(conversations::table)
+            .values((
+                conversations::kind.eq("meeting"),
+                conversations::creator_id.eq(creator_id),
+                conversations::meeting_room_id.eq(room_id),
+            ))
+            .on_conflict(conversations::meeting_room_id)
+            .do_nothing()
+            .execute(conn)
+            .await?
+            > 0;
+    }
+    Ok(conversations::table
         .filter(conversations::meeting_room_id.eq(room_id))
         .select(Conversation::as_select())
         .first(conn)
         .await
+        .optional()?
+        .map(|chat| (chat, created)))
 }
 
 /// Advances the user's read progress to `latest_sequence` and clears their unread flag. A read message has also
@@ -756,27 +811,32 @@ pub(crate) async fn conversation_receipts(
     conversation_id: Uuid,
     viewer_id: Uuid,
 ) -> QueryResult<MessageReceipts> {
-    let others: Vec<ParticipantProgress> = sql_query(
-        "WITH participants AS (
-             SELECT user_id FROM conversation_members WHERE conversation_id = $1
-             UNION
-             SELECT direct_user_low_id FROM conversations WHERE id = $1 AND kind = 'direct'
-             UNION
-             SELECT direct_user_high_id FROM conversations WHERE id = $1 AND kind = 'direct'
-         )
+    let others: Vec<ParticipantProgress> = sql_query(format!(
+        "WITH participants AS ({CONVERSATION_PARTICIPANTS})
          SELECT COALESCE(reads.last_delivered_sequence, 0) AS delivered,
                 COALESCE(reads.last_read_sequence, 0) AS read
          FROM participants
          LEFT JOIN conversation_read_states AS reads
-           ON reads.conversation_id = $1 AND reads.user_id = participants.user_id
-         WHERE participants.user_id IS NOT NULL AND participants.user_id <> $2",
-    )
-    .bind::<SqlUuid, _>(conversation_id)
+           ON reads.conversation_id = participants.conversation_id
+          AND reads.user_id = participants.user_id
+         WHERE participants.user_id IS NOT NULL AND participants.user_id <> $2"
+    ))
+    .bind::<Array<SqlUuid>, _>(vec![conversation_id])
     .bind::<SqlUuid, _>(viewer_id)
     .load(conn)
     .await?;
     Ok(message_receipts(&others))
 }
+
+/// The participants of the conversations in `$1` (a UUID array), as `(conversation_id, user_id)` rows: a group's
+/// members and the two users of a direct conversation. A direct conversation's user is NULL once their account
+/// is deleted, so callers filter NULLs.
+const CONVERSATION_PARTICIPANTS: &str =
+    "SELECT conversation_id, user_id FROM conversation_members WHERE conversation_id = ANY($1)
+     UNION
+     SELECT id, direct_user_low_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
+     UNION
+     SELECT id, direct_user_high_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'";
 
 #[derive(QueryableByName)]
 struct Participant {
@@ -794,16 +854,10 @@ pub(crate) async fn other_participants(
     if conversation_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let participants: Vec<Participant> = sql_query(
-        "SELECT user_id FROM (
-             SELECT user_id FROM conversation_members WHERE conversation_id = ANY($1)
-             UNION
-             SELECT direct_user_low_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
-             UNION
-             SELECT direct_user_high_id FROM conversations WHERE id = ANY($1) AND kind = 'direct'
-         ) AS participants
-         WHERE user_id IS NOT NULL AND user_id <> $2",
-    )
+    let participants: Vec<Participant> = sql_query(format!(
+        "SELECT DISTINCT user_id FROM ({CONVERSATION_PARTICIPANTS}) AS participants
+         WHERE user_id IS NOT NULL AND user_id <> $2"
+    ))
     .bind::<Array<SqlUuid>, _>(conversation_ids.to_vec())
     .bind::<SqlUuid, _>(excluded_user_id)
     .load(conn)
@@ -837,8 +891,9 @@ pub(crate) async fn publish_progress_change(
     for (conversation_id, room_id) in meeting_chats {
         let Some(room_id) = room_id else { continue };
         users.extend(
-            meeting_chat_recipients(conn, &room_id)
-                .await?
+            LiveRoom::read(&state.room_repo, &room_id)
+                .await
+                .users()
                 .into_iter()
                 .filter(|user_id| Some(*user_id) != reader),
         );
